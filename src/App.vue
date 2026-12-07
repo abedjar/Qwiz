@@ -1,5 +1,5 @@
 <script setup>
-import { onMounted } from 'vue'
+import { onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { library, refreshLibrary, backup, backupLabel, backupStale, markBackup } from './store'
 import { exportBackup } from './files'
@@ -11,11 +11,22 @@ import DialogHost from './components/DialogHost.vue'
 
 const route = useRoute()
 const router = useRouter()
+const sidebarCollapsed = ref(false)
+const sidebarHovered = ref(false)
+const sidebarRearm = ref(false)
+const openPools = ref(new Set())
+const sidebarPools = ref([])
+function togglePool(id) { const next = new Set(openPools.value); next.has(id) ? next.delete(id) : next.add(id); openPools.value = next }
+async function loadSidebarPools() { sidebarPools.value = await Promise.all(library.pools.map((p) => api.get(`/pools/${p.id}`))) }
+async function refreshSidebar() { await refreshLibrary(); await loadSidebarPools() }
+function collapseSidebar() { sidebarCollapsed.value = true; sidebarRearm.value = true }
+function showSidebar() { sidebarCollapsed.value = false; sidebarRearm.value = false }
+function sidebarLeave() { sidebarHovered.value = false; sidebarRearm.value = false }
 
 async function newPool() {
   const name = await promptDialog({ title: 'New question pool', label: 'Name', placeholder: 'e.g. Data Structures II', confirm: 'Create pool' })
   if (!name) return
-  try { const p = await api.post('/pools', { name }); await refreshLibrary(); router.push(`/pools/${p.id}`) } catch (e) { toast(e.message, 'error') }
+  try { const p = await api.post('/pools', { name }); await refreshSidebar(); router.push(`/pools/${p.id}`) } catch (e) { toast(e.message, 'error') }
 }
 async function newExam() {
   const title = await promptDialog({ title: 'New exam', label: 'Title', placeholder: 'e.g. COSC 2006 Final', confirm: 'Create exam' })
@@ -25,17 +36,24 @@ async function newExam() {
 async function backupNow() {
   try { const { blob, filename } = await exportBackup(); saveBlob(blob, filename); markBackup(); toast('Backup downloaded') } catch (e) { toast(e.message, 'error') }
 }
-onMounted(refreshLibrary)
+onMounted(refreshSidebar)
+watch(() => route.fullPath, refreshSidebar)
+watch(() => library.pools, loadSidebarPools)
 </script>
 
 <template>
   <router-view v-if="route.name === 'print'" />
-  <div v-else class="app">
-    <aside class="side">
-      <router-link to="/" class="brand"><span class="brand-mark"><Icon name="check" :size="18" /></span>Exam Maker</router-link>
+  <div v-else class="app" :class="{ 'sidebar-collapsed': sidebarCollapsed }">
+    <aside class="side" :class="{ collapsed: sidebarCollapsed, revealed: sidebarCollapsed && sidebarHovered && !sidebarRearm }" @mouseenter="sidebarHovered = true" @mouseleave="sidebarLeave">
+      <button v-if="sidebarCollapsed" class="sidebar-reveal" aria-label="Show sidebar" @click="showSidebar"><Icon name="panel" /></button>
+      <router-link to="/" class="brand"><span class="brand-mark"><Icon name="check" :size="18" /></span><span>Qwiz</span></router-link>
+      <button v-if="!sidebarCollapsed" class="sidebar-toggle btn quiet sm" title="Hide sidebar" @click="collapseSidebar"><Icon name="panel" :size="14" /> Hide sidebar</button>
       <div class="side-scroll">
         <div class="side-h"><span>Question pools</span><button class="btn quiet sm icon" title="New pool" aria-label="New pool" @click="newPool"><Icon name="plus" :size="14" /></button></div>
-        <router-link v-for="p in library.pools" :key="p.id" :to="`/pools/${p.id}`" class="link"><Icon name="folder" /><span class="clamp" style="-webkit-line-clamp:1">{{ p.name }}</span><span class="n">{{ p.questions }}</span></router-link>
+        <div v-for="p in sidebarPools" :key="p.id" class="pool-nav">
+          <div class="pool-nav-head"><button class="btn quiet sm icon pool-toggle" :aria-label="`${openPools.has(p.id) ? 'Collapse' : 'Expand'} ${p.name}`" @click="togglePool(p.id)"><Icon name="right" :size="13" :class="{ open: openPools.has(p.id) }" /></button><router-link :to="`/pools/${p.id}`" class="link"><Icon name="folder" /><span class="clamp" style="-webkit-line-clamp:1">{{ p.name }}</span><span class="n">{{ p.questions }}</span></router-link></div>
+          <div v-if="openPools.has(p.id)" class="pool-nav-cats"><router-link v-for="c in p.categories || []" :key="c.id" :to="{ path: `/pools/${p.id}`, query: { category: c.id } }" class="link sub-link"><span class="cat-dot">·</span><span class="clamp" style="-webkit-line-clamp:1">{{ c.name }}</span><span class="n">{{ c.questions }}</span></router-link></div>
+        </div>
         <div v-if="library.loaded && !library.pools.length" class="empty-note">No pools yet</div>
         <div class="side-h"><span>Exams</span><button class="btn quiet sm icon" title="New exam" aria-label="New exam" @click="newExam"><Icon name="plus" :size="14" /></button></div>
         <router-link v-for="e in library.exams" :key="e.id" :to="`/exams/${e.id}`" class="link"><Icon name="file" /><span class="clamp" style="-webkit-line-clamp:1">{{ e.title }}</span></router-link>
@@ -46,7 +64,7 @@ onMounted(refreshLibrary)
         <button class="btn sm" @click="backupNow"><Icon name="download" :size="14" /> Back up data</button>
       </div>
     </aside>
-    <main class="main"><router-view v-slot="{ Component }"><component :is="Component" :key="route.path" /></router-view></main>
+    <main class="main"><router-view v-slot="{ Component }"><component :is="Component" :key="route.fullPath" /></router-view></main>
   </div>
   <DialogHost />
 </template>

@@ -51,7 +51,7 @@ Answer: Model answer text.`
       <p class="muted">Paste Markdown questions, or choose a Markdown file or an exported pool (.json).</p>
       <div class="row">
         <label class="btn sm">Choose file<input type="file" accept=".md,.txt,.json" hidden @change="onFile" /></label>
-        <select v-model="format" style="width:auto;height:26px"><option value="md">Markdown</option><option value="json">Exam Maker pool (JSON)</option></select>
+        <select v-model="format" style="width:auto;height:26px"><option value="md">Markdown</option><option value="json">Qwiz pool (JSON)</option></select>
       </div>
       <textarea v-model="text" class="code" rows="11" placeholder="Paste questions here"></textarea>
       <details>

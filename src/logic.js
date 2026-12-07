@@ -95,7 +95,7 @@ export async function storeAssetsFromExport(assets) {
 }
 
 // ---------- forms (versions) ----------
-// Form A uses the base questions; later forms rotate through each slot's variations.
+// Forms rotate through question variations; per-item choice orders can apply to every form.
 export async function generateVersions(examId, count, seed) {
   return db.transaction('rw', db.exams, db.exam_items, db.questions, db.exam_versions, async () => {
     const exam = await db.exams.get(examId)
@@ -114,7 +114,12 @@ export async function generateVersions(examId, count, seed) {
         const qid = cands[i % cands.length]
         const entry = { qid }
         const q = await db.questions.get(qid)
-        if (i > 0 && settings.shuffle_options && OPTION_TYPES.includes(q.type)) {
+        if ((it.payload?.choice_order || (i > 0 && settings.shuffle_options)) && OPTION_TYPES.includes(q.type)) {
+          if (it.payload?.choice_order?.length === q.options.length) {
+            entry.order = it.payload.choice_order.slice()
+            plans[labels[i]][String(it.id)] = entry
+            continue
+          }
           entry.order = shuffle(q.options.map((_, k) => k), rngFrom(`${seed}:${labels[i]}:${qid}`))
         }
         plans[labels[i]][String(it.id)] = entry
@@ -153,7 +158,7 @@ export async function buildDocument(examId, versionId = null) {
       if (!q) continue
       let opts = q.options
       let ans = q.answer
-      const order = entry.order
+      const order = it.payload?.choice_order || entry.order
       if (order && OPTION_TYPES.includes(q.type) && order.length === opts.length) {
         opts = order.map((i) => opts[i])
         ans = q.type === 'mcq' ? (order.includes(ans) ? order.indexOf(ans) : null)

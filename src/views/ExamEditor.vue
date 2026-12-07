@@ -1,6 +1,6 @@
 <script setup>
 import { ref, computed, watch, onMounted, nextTick } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { api, debounce } from '../api'
 import { rowPreview } from '../markdown'
 import { refreshLibrary } from '../store'
@@ -13,8 +13,10 @@ import Menu from '../components/Menu.vue'
 import Segmented from '../components/Segmented.vue'
 import ExamDocument from '../components/ExamDocument.vue'
 import QuestionEditor from '../components/QuestionEditor.vue'
+import { shuffle } from '../rng'
 
 const route = useRoute()
+const router = useRouter()
 const id = computed(() => Number(route.params.id))
 const exam = ref(null)
 const items = ref([])
@@ -29,7 +31,10 @@ const versionId = ref('')
 const view = ref('student')
 const doc = ref(null)
 const selectedId = ref(null)
+const bankSelectedId = ref(null)
 const bankOpen = ref(true)
+const splitRatio = ref(50)
+const syncingBank = ref(false)
 const setupOpen = ref(false)
 const formsOpen = ref(false)
 const formCount = ref(3)
@@ -40,9 +45,21 @@ const editingCategories = ref([])
 const loadError = ref('')
 let ready = false
 let uid = 0
+let selectionSync = 0
 const withUid = (it) => ({ ...it, uid: it.id ?? `new-${++uid}` })
 const fail = (e) => toast(e.message, 'error')
 const TYPE_LABEL = { mcq: 'Single', mcq_multi: 'Multi', tf: 'T/F', fill_blank: 'Fill', essay: 'Essay' }
+function resizePanes(event) {
+  event.preventDefault()
+  const bar = event.currentTarget
+  const rect = bar.parentElement.getBoundingClientRect()
+  bar.classList.add('dragging')
+  const move = (e) => { splitRatio.value = Math.max(25, Math.min(75, ((e.clientX - rect.left) / rect.width) * 100)) }
+  const stop = () => { bar.classList.remove('dragging'); window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', stop) }
+  window.addEventListener('pointermove', move)
+  window.addEventListener('pointerup', stop, { once: true })
+}
+function resetPaneSize() { splitRatio.value = 50 }
 
 async function refreshDoc() {
   doc.value = await api.get(`/exams/${id.value}/document${versionId.value ? `?version=${versionId.value}` : ''}`)
@@ -104,7 +121,7 @@ async function insertItem(item, matchKey) {
   items.value.splice(at, 0, withUid(item))
   const saved = await saveItems(true)
   const added = saved?.[at]
-  if (added) selectedId.value = added.id
+  if (added) { selectedId.value = added.id; bankSelectedId.value = item.question_id ?? null }
   await nextTick()
   document.querySelector('.block.sel')?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
 }
@@ -128,19 +145,73 @@ async function onDropQuestion(qid, afterItemId) {
   const at = afterItemId == null ? 0 : items.value.findIndex((x) => x.id === afterItemId) + 1
   items.value.splice(at, 0, withUid({ kind: 'question', question_id: qid, payload: {}, question: q, variations: q?.variations.length ?? 0 }))
   const saved = await saveItems(true)
-  if (saved?.[at]) selectedId.value = saved[at].id
+  if (saved?.[at]) { selectedId.value = saved[at].id; bankSelectedId.value = qid }
 }
 
-// events from the paper
-const onSelect = (itemId) => (selectedId.value = selectedId.value === itemId ? null : itemId)
+// Keep the source question highlighted even when its pool or category isn't currently shown.
+async function onSelect(itemId) {
+  const sync = ++selectionSync
+  selectedId.value = itemId
+  const block = doc.value?.blocks.find((b) => b.item_id === itemId)
+  if (!block?.base_id) { bankSelectedId.value = null; return }
+  try {
+    const q = await api.get(`/questions/${block.base_id}`)
+    if (sync !== selectionSync) return
+    bankSelectedId.value = q.id
+    syncingBank.value = true
+    poolId.value = q.pool_id
+    catFilter.value = q.category_id
+    search.value = ''
+    await loadBank()
+    if (sync !== selectionSync) return
+    await nextTick()
+    document.querySelector('.bank-list .bank-item.selected')?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+  } catch (e) { fail(e) }
+  finally { if (sync === selectionSync) syncingBank.value = false }
+}
+function selectBankQuestion(q) {
+  selectionSync++
+  bankSelectedId.value = q.id
+  selectedId.value = items.value.find((i) => i.kind === 'question' && i.question_id === q.id)?.id ?? null
+  nextTick(() => document.querySelector('.desk .block.sel')?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }))
+}
 function onReorder(ids) {
   items.value = ids.map((i) => items.value.find((x) => x.id === i)).filter(Boolean)
   saveItems(false)
 }
 async function onRemove(itemId) {
   items.value = items.value.filter((x) => x.id !== itemId)
-  if (selectedId.value === itemId) selectedId.value = null
+  if (selectedId.value === itemId) { selectedId.value = null; bankSelectedId.value = null }
   await saveItems(true)
+}
+function clearSelection() { selectedId.value = null; bankSelectedId.value = null }
+async function shuffleQuestionChoices(itemId) {
+  const item = items.value.find((i) => i.id === itemId)
+  if (!item || item.kind !== 'question') return
+  try {
+    const q = await api.get(`/questions/${item.question_id}`)
+    if (!['mcq', 'mcq_multi'].includes(q.type)) return
+    item.payload = { ...item.payload, choice_order: shuffle(q.options.map((_, i) => i)) }
+    await saveItems(true)
+    bankSelectedId.value = item.question_id
+  } catch (e) { fail(e) }
+}
+async function shuffleExamQuestions() {
+  const slots = items.value.map((item, i) => item.kind === 'question' ? i : -1).filter((i) => i >= 0)
+  const qs = shuffle(slots.map((i) => items.value[i]))
+  slots.forEach((slot, i) => { items.value[slot] = qs[i] })
+  await saveItems(false)
+  await refreshDoc()
+}
+async function shuffleAllChoices() {
+  try {
+    const updates = await Promise.all(items.value.filter((i) => i.kind === 'question').map(async (item) => {
+      const q = await api.get(`/questions/${item.question_id}`)
+      return { item, q }
+    }))
+    for (const { item, q } of updates) if (['mcq', 'mcq_multi'].includes(q.type)) item.payload = { ...item.payload, choice_order: shuffle(q.options.map((_, i) => i)) }
+    await saveItems(true)
+  } catch (e) { fail(e) }
 }
 function onInstructions(itemId, text) {
   const it = items.value.find((x) => x.id === itemId)
@@ -178,6 +249,10 @@ async function clearForms() {
   await api.del(`/exams/${id.value}/versions`)
   versions.value = []; versionId.value = ''; formsOpen.value = false
 }
+async function deleteExam() {
+  if (!(await confirmDialog({ title: `Delete “${exam.value.title}”?`, message: 'The exam and its generated forms will be deleted. Questions in your pools are not affected.', confirm: 'Delete exam' }))) return
+  try { await api.del(`/exams/${id.value}`); await refreshLibrary(); router.push('/') } catch (e) { fail(e) }
+}
 const formOptions = computed(() => [{ value: '', label: 'Base' }, ...versions.value.map((v) => ({ value: v.id, label: v.label }))])
 
 async function onLogo(ev) {
@@ -199,8 +274,10 @@ async function downloadZip() {
 }
 
 watch(versionId, refreshDoc)
-watch(poolId, () => { catFilter.value = ''; loadBank() })
-watch(catFilter, loadBank)
+watch(selectedId, async () => { await nextTick(); document.querySelector('.desk .block.sel')?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }) })
+watch(bankSelectedId, async () => { await nextTick(); document.querySelector('.bank-list .bank-item.selected')?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }) })
+watch(poolId, () => { if (syncingBank.value) return; catFilter.value = ''; loadBank() })
+watch(catFilter, () => { if (!syncingBank.value) loadBank() })
 watch(search, debounce(loadBank, 250))
 onMounted(() => load().catch((e) => (loadError.value = e.message)))
 </script>
@@ -212,10 +289,16 @@ onMounted(() => load().catch((e) => (loadError.value = e.message)))
       <input class="title-input" type="text" v-model="exam.title" aria-label="Exam title" />
       <span class="saved">{{ saveState === 'saving' ? 'Saving…' : 'Saved' }}</span>
       <span class="grow"></span>
+      <Menu>
+        <template #trigger="{ toggle }"><button class="btn sm" @click="toggle"><Icon name="shuffle" :size="14" /> Shuffle <Icon name="down" :size="12" /></button></template>
+        <button class="menu-item" @click="shuffleExamQuestions"><Icon name="shuffle" /><span>Shuffle questions<small>Reorders the questions in every form</small></span></button>
+        <button class="menu-item" @click="shuffleAllChoices"><Icon name="shuffle" /><span>Shuffle choices<small>Randomizes choice order for every form</small></span></button>
+      </Menu>
       <Segmented v-if="versions.length" v-model="versionId" :options="formOptions" small />
       <button class="btn sm" @click="formsOpen = true"><Icon name="layers" :size="14" /> {{ versions.length ? 'Manage forms' : 'Create forms' }}</button>
       <Segmented v-model="view" :options="[{ value: 'student', label: 'Student copy' }, { value: 'key', label: 'Answer key' }]" small />
       <button class="btn" @click="setupOpen = true"><Icon name="sliders" /> Setup</button>
+      <button class="btn" style="color:var(--red)" @click="deleteExam"><Icon name="trash" /> Delete exam</button>
       <Menu>
         <template #trigger="{ toggle }"><button class="btn primary" @click="toggle"><Icon name="download" /> Export <Icon name="down" :size="14" /></button></template>
         <div class="menu-head">{{ formName ? `Form ${formName}` : 'Base exam' }}</div>
@@ -228,7 +311,7 @@ onMounted(() => load().catch((e) => (loadError.value = e.message)))
       </Menu>
     </div>
 
-    <div class="wb-body" :style="{ gridTemplateColumns: bankOpen ? '340px minmax(0, 1fr)' : 'minmax(0, 1fr)' }">
+    <div class="wb-body" :style="{ gridTemplateColumns: bankOpen ? `minmax(0, ${splitRatio}fr) 8px minmax(0, ${100 - splitRatio}fr)` : 'minmax(0, 1fr)' }">
       <aside v-if="bankOpen" class="bank">
         <div class="bank-top">
           <select v-model="poolId" aria-label="Question pool"><option v-for="p in pools" :key="p.id" :value="p.id">{{ p.name }}</option></select>
@@ -248,7 +331,7 @@ onMounted(() => load().catch((e) => (loadError.value = e.message)))
           <draggable :list="bank" item-key="id" :sort="false" :group="{ name: 'questions', pull: 'clone', put: false }"
                      filter=".used" :prevent-on-filter="false" class="bank-items">
             <template #item="{ element: q }">
-              <div class="bank-item" :class="{ used: inExam.has(q.id) }" :title="inExam.has(q.id) ? 'Already in this exam' : 'Drag onto the paper, or press +'">
+              <div class="bank-item" :data-question-id="q.id" :class="{ used: inExam.has(q.id), selected: bankSelectedId === q.id }" :title="inExam.has(q.id) ? 'Already in this exam' : 'Drag onto the paper, or press +'" @click="selectBankQuestion(q)">
                 <div class="grow">
                   <div class="clamp" v-html="rowPreview(q.body_md)"></div>
                   <div class="row" style="margin-top:4px;gap:6px">
@@ -265,10 +348,12 @@ onMounted(() => load().catch((e) => (loadError.value = e.message)))
         </div>
       </aside>
 
+      <div v-if="bankOpen" class="pane-splitter" role="separator" aria-orientation="vertical" aria-label="Resize question bank and exam preview" @pointerdown="resizePanes" @dblclick="resetPaneSize"></div>
+
       <div class="deskwrap">
-      <section class="desk" @click="selectedId = null">
+      <section class="desk" @click="clearSelection">
         <ExamDocument v-if="doc" :doc="doc" :show-key="view === 'key'" editable :selected-id="selectedId"
-          @select="onSelect" @drop-question="onDropQuestion" @reorder="onReorder" @remove="onRemove" @edit="onEdit" @instructions="onInstructions" @open-setup="setupOpen = true" />
+          @select="onSelect" @drop-question="onDropQuestion" @reorder="onReorder" @remove="onRemove" @edit="onEdit" @shuffle-choices="shuffleQuestionChoices" @instructions="onInstructions" @open-setup="setupOpen = true" />
       </section>
       <div class="dock no-print">
         <button class="btn sm" @click="addBlock('instructions')"><Icon name="text" :size="14" /> Add instructions</button>

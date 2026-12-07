@@ -54,7 +54,7 @@ export async function exportBackup() {
 export async function importBackup(file) {
   let data
   try { data = JSON.parse(await file.text()) } catch { throw new Error('That file is not a valid backup.') }
-  if (data.format !== 'exam-maker-backup') throw new Error('That file is not an Exam Maker backup.')
+  if (data.format !== 'exam-maker-backup') throw new Error('That file is not a Qwiz backup.')
   const assets = data.assets.map((a) => ({ ...a, data: L.b64ToBuf(a.data) }))
   await db.transaction('rw', [...TABLES.map((t) => db[t]), db.assets], async () => {
     for (const t of TABLES) { await db[t].clear(); await db[t].bulkAdd(data.tables[t] || []) }

@@ -27,7 +27,7 @@ async function boot() {
     backup.persisted = (await navigator.storage?.persisted?.()) || (await navigator.storage?.persist?.()) || false
     await seedIfEmpty()
   } catch (e) {
-    document.getElementById('app').innerHTML = `<div style="padding:32px;font:15px system-ui;max-width:560px"><h2>Exam Maker could not open its local database</h2><p><code>${e.message}</code></p><p>If you are in a private or incognito window, or have strict privacy settings, the browser blocks the local database Exam Maker needs. Try a normal window.</p></div>`
+    document.getElementById('app').innerHTML = `<div style="padding:32px;font:15px system-ui;max-width:560px"><h2>Qwiz could not open its local database</h2><p><code>${e.message}</code></p><p>If you are in a private or incognito window, or have strict privacy settings, the browser blocks the local database Qwiz needs. Try a normal window.</p></div>`
     return
   }
   createApp(App).use(router).mount('#app')

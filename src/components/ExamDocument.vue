@@ -12,7 +12,7 @@ const props = defineProps({
   editable: Boolean,
   selectedId: Number,
 })
-const emit = defineEmits(['select', 'remove', 'edit', 'reorder', 'instructions', 'open-setup', 'drop-question'])
+const emit = defineEmits(['select', 'remove', 'edit', 'shuffle-choices', 'reorder', 'instructions', 'open-setup', 'drop-question'])
 
 const fm = computed(() => props.doc.front_matter)
 const st = computed(() => props.doc.settings)
@@ -88,6 +88,7 @@ function finishEdit(b) {
             <div class="tools left no-print"><span class="grip" title="Drag to reorder"><Icon name="grip" /></span></div>
             <div class="tools right no-print">
               <button v-if="b.kind === 'question'" class="btn sm icon" title="Edit question" @click.stop="emit('edit', b.id)"><Icon name="edit" :size="14" /></button>
+              <button v-if="b.kind === 'question' && ['mcq', 'mcq_multi'].includes(b.type)" class="btn sm icon" title="Shuffle choices in all forms" @click.stop="emit('shuffle-choices', b.item_id)"><Icon name="shuffle" :size="14" /></button>
               <button v-if="b.kind === 'instructions'" class="btn sm icon" title="Edit instructions" @click.stop="startEdit(b)"><Icon name="edit" :size="14" /></button>
               <button class="btn sm icon" title="Remove from exam" @click.stop="emit('remove', b.item_id)"><Icon name="trash" :size="14" /></button>
             </div>
