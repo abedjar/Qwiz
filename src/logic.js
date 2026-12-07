@@ -1,0 +1,315 @@
+// Domain logic (validation, forms, document builder, Markdown export, import/export). Runs entirely in the browser.
+import { db } from './db'
+import { rngFrom, shuffle } from './rng'
+
+export const TYPES = ['essay', 'mcq', 'mcq_multi', 'tf', 'fill_blank']
+export const OPTION_TYPES = ['mcq', 'mcq_multi']
+export const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+export const DEFAULT_FRONT = {
+  course_code: '', course_name: '', term: '', date: '', duration: '', instructor: '',
+  total_marks: '', logo_asset: null, instructions_md: '',
+}
+export const DEFAULT_SETTINGS = {
+  shuffle_options: true, essay_lines: 8, page_size: 'Letter', front_page_separate: false,
+  page_numbers: true, show_points: true, student_fields: true,
+}
+export const fmt = (x) => (Number.isInteger(+x) ? String(+x) : String(Math.round(+x * 100) / 100))
+export const ASSET_RE = /asset:(\d+)/g
+
+// ---------- pools ----------
+export async function createPool(name, description = '') {
+  if (!name?.trim()) throw new Error('Give the pool a name.')
+  return db.transaction('rw', db.pools, db.categories, async () => {
+    const id = await db.pools.add({ name: name.trim(), description })
+    await db.categories.add({ pool_id: id, name: 'General' })
+    return id
+  })
+}
+
+// ---------- questions ----------
+export function normalizeQuestion(data) {
+  const t = data.type
+  if (!TYPES.includes(t)) throw new Error(`Unknown question type: ${t}`)
+  const body = String(data.body_md ?? '').trimEnd()
+  if (!body.trim()) throw new Error('Write the question text.')
+  const points = Number(data.points ?? 1)
+  if (Number.isNaN(points)) throw new Error('Marks must be a number.')
+  const tags = (data.tags || []).map((x) => String(x).trim()).filter(Boolean)
+  let options = []
+  let answer = data.answer
+  if (OPTION_TYPES.includes(t)) {
+    options = (data.options || []).map(String)
+    if (options.length < 2 || options.some((o) => !o.trim())) throw new Error('Multiple-choice questions need at least two non-empty options.')
+    if (t === 'mcq') {
+      if (!Number.isInteger(answer) || answer < 0 || answer >= options.length) throw new Error('Mark the correct option.')
+    } else {
+      if (!Array.isArray(answer)) throw new Error('Mark at least one correct option.')
+      answer = [...new Set(answer.map(Number).filter((a) => Number.isInteger(a) && a >= 0 && a < options.length))].sort((a, b) => a - b)
+      if (!answer.length) throw new Error('Mark at least one correct option.')
+    }
+  } else if (t === 'tf') answer = Boolean(answer)
+  else if (t === 'fill_blank') {
+    if (typeof answer === 'string') answer = answer.split('|')
+    answer = (answer || []).map((a) => String(a).trim()).filter(Boolean)
+  } else answer = String(answer ?? '')
+  return { type: t, body_md: body, options, answer, points, tags }
+}
+
+export const insertQuestion = (poolId, categoryId, norm, parentId = null) =>
+  db.questions.add({ pool_id: poolId, category_id: categoryId, parent_id: parentId, ...norm, created_at: new Date().toISOString() })
+
+export async function resolveCategory(poolId, name) {
+  const cats = await db.categories.where('pool_id').equals(poolId).sortBy('id')
+  if (name) {
+    const hit = cats.find((c) => c.name.toLowerCase() === name.toLowerCase())
+    return hit ? hit.id : db.categories.add({ pool_id: poolId, name })
+  }
+  return cats[0].id
+}
+
+// ---------- assets (images) ----------
+async function sha256Hex(buf) {
+  if (globalThis.crypto?.subtle) {
+    const h = await crypto.subtle.digest('SHA-256', buf)
+    return [...new Uint8Array(h)].map((b) => b.toString(16).padStart(2, '0')).join('')
+  }
+  return `${buf.byteLength}-${Date.now()}-${Math.random()}`
+}
+// Call outside Dexie transactions (it awaits non-Dexie promises).
+export async function storeAsset(filename, mime, data) {
+  const sha = await sha256Hex(data)
+  const hit = await db.assets.where('sha256').equals(sha).first()
+  return hit ? hit.id : db.assets.add({ sha256: sha, filename, mime, data })
+}
+export const bufToB64 = (buf) => {
+  const b = new Uint8Array(buf); let s = ''
+  for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode.apply(null, b.subarray(i, i + 0x8000))
+  return btoa(s)
+}
+export const b64ToBuf = (b64) => { const s = atob(b64); const u = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i); return u.buffer }
+export const assetIdsIn = (text) => [...new Set([...String(text).matchAll(ASSET_RE)].map((m) => Number(m[1])))]
+export async function storeAssetsFromExport(assets) {
+  const map = {}
+  for (const [old, a] of Object.entries(assets || {})) map[Number(old)] = await storeAsset(a.filename, a.mime, b64ToBuf(a.data))
+  return map
+}
+
+// ---------- forms (versions) ----------
+// Form A uses the base questions; later forms rotate through each slot's variations.
+export async function generateVersions(examId, count, seed) {
+  return db.transaction('rw', db.exams, db.exam_items, db.questions, db.exam_versions, async () => {
+    const exam = await db.exams.get(examId)
+    const settings = { ...DEFAULT_SETTINGS, ...exam.settings }
+    const items = (await db.exam_items.where('exam_id').equals(examId).sortBy('position')).filter((i) => i.kind === 'question' && i.question_id)
+    const labels = Array.from({ length: count }, (_, i) => LETTERS[i])
+    const plans = Object.fromEntries(labels.map((l) => [l, {}]))
+    let short = 0
+    for (const it of items) {
+      const base = await db.questions.get(it.question_id)
+      if (!base) continue
+      const kids = (await db.questions.where('parent_id').equals(base.id).sortBy('id')).map((k) => k.id)
+      const cands = [base.id, ...shuffle(kids, rngFrom(`${seed}:slot:${it.id}`))]
+      if (cands.length < count) short++
+      for (let i = 0; i < labels.length; i++) {
+        const qid = cands[i % cands.length]
+        const entry = { qid }
+        const q = await db.questions.get(qid)
+        if (i > 0 && settings.shuffle_options && OPTION_TYPES.includes(q.type)) {
+          entry.order = shuffle(q.options.map((_, k) => k), rngFrom(`${seed}:${labels[i]}:${qid}`))
+        }
+        plans[labels[i]][String(it.id)] = entry
+      }
+    }
+    await db.exam_versions.where('exam_id').equals(examId).delete()
+    for (const label of labels) await db.exam_versions.add({ exam_id: examId, label, seed, data: plans[label] })
+    return short
+  })
+}
+
+// ---------- document: one result feeds preview, print view and Markdown ----------
+export async function buildDocument(examId, versionId = null) {
+  const exam = await db.exams.get(examId)
+  if (!exam) throw new Error('Exam not found')
+  const fm = { ...DEFAULT_FRONT, ...exam.front_matter }
+  const settings = { ...DEFAULT_SETTINGS, ...exam.settings }
+  let plan = {}
+  let label = null
+  if (versionId) {
+    const v = await db.exam_versions.get(versionId)
+    if (v && v.exam_id === examId) { plan = v.data; label = v.label }
+  }
+  const blocks = []
+  let n = 0
+  let total = 0
+  const items = await db.exam_items.where('exam_id').equals(examId).sortBy('position')
+  for (const it of items) {
+    if (it.kind === 'question') {
+      const entry = plan[String(it.id)] || {}
+      let q = null
+      for (const qid of [entry.qid, it.question_id]) {
+        if (qid) q = await db.questions.get(qid)
+        if (q) break
+      }
+      if (!q) continue
+      let opts = q.options
+      let ans = q.answer
+      const order = entry.order
+      if (order && OPTION_TYPES.includes(q.type) && order.length === opts.length) {
+        opts = order.map((i) => opts[i])
+        ans = q.type === 'mcq' ? (order.includes(ans) ? order.indexOf(ans) : null)
+          : order.flatMap((orig, pos) => (ans.includes(orig) ? [pos] : []))
+      }
+      n++
+      total += q.points
+      blocks.push({ kind: 'question', item_id: it.id, base_id: it.question_id, number: n, id: q.id, type: q.type,
+        body_md: q.body_md, options: opts, answer: ans, points: q.points })
+    } else if (it.kind === 'instructions') blocks.push({ kind: 'instructions', item_id: it.id, body_md: it.payload?.text || '' })
+    else if (it.kind === 'page_break') blocks.push({ kind: 'page_break', item_id: it.id })
+  }
+  return { exam: { id: exam.id, title: exam.title }, front_matter: fm, settings, version: label, total_points: total, blocks }
+}
+
+export function answerText(b) {
+  const a = b.answer
+  if (b.type === 'mcq') return Number.isInteger(a) ? LETTERS[a] : '?'
+  if (b.type === 'mcq_multi') return (a || []).map((i) => LETTERS[i]).join(', ')
+  if (b.type === 'tf') return a ? 'True' : 'False'
+  if (b.type === 'fill_blank') return (a || []).join(' | ')
+  return a || ''
+}
+
+export async function toMarkdown(doc, key = false) {
+  const fm = doc.front_matter
+  const st = doc.settings
+  const ids = assetIdsIn(JSON.stringify(doc))
+  if (fm.logo_asset) ids.push(fm.logo_asset)
+  const names = {}
+  for (const id of new Set(ids)) {
+    const a = await db.assets.get(id)
+    names[id] = `${id}${a ? (a.filename.match(/\.[^.]+$/) || [''])[0] : ''}`
+  }
+  const rw = (s) => String(s || '').replace(ASSET_RE, (_, id) => `assets/${names[id] || id}`)
+  const L = []
+  if (fm.logo_asset) L.push(`![logo](assets/${names[fm.logo_asset]})`, '')
+  L.push(`# ${doc.exam.title}`)
+  const course = [fm.course_code, fm.course_name].filter(Boolean).join(' — ')
+  if (course) L.push('', `**${course}**`)
+  const tag = (doc.version ? `Form ${doc.version}` : '') + (key ? ' — ANSWER KEY' : '')
+  if (tag.trim()) L.push('', `**${tag.replace(/^[ —]+|[ —]+$/g, '')}**`)
+  L.push('')
+  for (const [k, v] of [['Term', fm.term], ['Date', fm.date], ['Duration', fm.duration], ['Instructor', fm.instructor],
+    ['Total marks', fm.total_marks || fmt(doc.total_points)]]) if (v) L.push(`- **${k}:** ${v}`)
+  if (st.student_fields && !key) L.push('', 'Name: ______________________________  Student ID: ________________')
+  if (fm.instructions_md.trim()) L.push('', rw(fm.instructions_md).trim())
+  L.push('', '---', '')
+  const PB = '<div style="page-break-after: always;"></div>'
+  if (st.front_page_separate) L.push(PB, '')
+  for (const b of doc.blocks) {
+    if (b.kind === 'page_break') L.push(PB, '')
+    else if (b.kind === 'instructions') L.push(rw(b.body_md).trim(), '')
+    else {
+      const marks = st.show_points ? ` *(${fmt(b.points)} mark${b.points === 1 ? '' : 's'})*` : ''
+      L.push(`**${b.number}.**${marks}`, '', rw(b.body_md).trim(), '')
+      if (OPTION_TYPES.includes(b.type)) {
+        if (b.type === 'mcq_multi') L.push('*Select all that apply.*', '')
+        b.options.forEach((o, i) => L.push(`- **${LETTERS[i]}.** ${rw(o)}`))
+        L.push('')
+      } else if (b.type === 'tf') L.push('☐ True  ☐ False', '')
+      if (key) {
+        if (b.type === 'essay') L.push('> **Model answer:**', '>', ...rw(b.answer).split('\n').map((ln) => '> ' + ln), '')
+        else L.push(`**Answer:** ${answerText(b)}`, '')
+      }
+    }
+  }
+  return L.join('\n').trimEnd() + '\n'
+}
+
+// ---------- import (Markdown) ----------
+const META_RE = /^(type|points|category|tags|variation)\s*:\s*(.*)$/i
+const OPT_RE = /^\s*[-*]\s*\[( |x|X)\]\s*(.*)$/
+const ANS_RE = /^answer\s*:\s*(.*)$/i
+
+export function parseMarkdownImport(text) {
+  const out = []
+  for (let raw of text.trim().split(/\n\s*-{3,}\s*(?:\n|$)/)) {
+    raw = raw.trim()
+    if (!raw) continue
+    const lines = raw.split('\n')
+    const meta = {}
+    let i = 0
+    for (; i < lines.length; i++) {
+      const m = META_RE.exec(lines[i].trim())
+      if (!m) break
+      meta[m[1].toLowerCase()] = m[2].trim()
+    }
+    const body = []; const opts = []; const correct = []; let ans = []; let inAns = false
+    for (const ln of lines.slice(i)) {
+      let m = OPT_RE.exec(ln)
+      if (m && !inAns) { opts.push(m[2].trim()); if (m[1].toLowerCase() === 'x') correct.push(opts.length - 1); continue }
+      m = ANS_RE.exec(ln.trim())
+      if (m && !inAns) { inAns = true; ans = [m[1]]; continue }
+      ;(inAns ? ans : body).push(ln)
+    }
+    const bodyMd = body.join('\n').trim()
+    const ansText = ans.join('\n').trim()
+    let t = (meta.type || '').toLowerCase().replace('-', '_')
+    if (!t) {
+      if (opts.length) t = correct.length > 1 ? 'mcq_multi' : 'mcq'
+      else if (['true', 'false'].includes(ansText.toLowerCase())) t = 'tf'
+      else if (bodyMd.includes('____')) t = 'fill_blank'
+      else t = 'essay'
+    }
+    const q = { type: t, body_md: bodyMd, options: opts, points: meta.points || 1,
+      tags: (meta.tags || '').split(',').map((x) => x.trim()).filter(Boolean), category: meta.category || '',
+      is_variation: ['1', 'true', 'yes'].includes((meta.variation || '').toLowerCase()) }
+    if (t === 'mcq') q.answer = correct.length ? correct[0] : null
+    else if (t === 'mcq_multi') q.answer = correct
+    else if (t === 'tf') q.answer = ansText.toLowerCase().startsWith('t')
+    else q.answer = ansText
+    out.push(q)
+  }
+  return out
+}
+
+// Run inside a Dexie transaction on questions + categories so a bad item rolls everything back.
+export async function importQuestions(poolId, items, assetMap = {}) {
+  const remap = (s) => String(s).replace(ASSET_RE, (_, id) => `asset:${assetMap[Number(id)] ?? id}`)
+  let parents = 0; let variations = 0; let last = null
+  const add = async (item, parent) => {
+    const it = { ...item, body_md: remap(item.body_md ?? ''), options: (item.options || []).map(remap) }
+    if (it.type === 'essay' && typeof it.answer === 'string') it.answer = remap(it.answer)
+    const norm = normalizeQuestion(it)
+    if (parent) return [await insertQuestion(poolId, parent[1], norm, parent[0]), parent[1]]
+    const cat = await resolveCategory(poolId, item.category)
+    return [await insertQuestion(poolId, cat, norm), cat]
+  }
+  for (const [idx, item] of items.entries()) {
+    try {
+      if (item.is_variation) {
+        if (!last) throw new Error('a variation must follow the question it belongs to')
+        await add(item, last); variations++; continue
+      }
+      last = await add(item, null); parents++
+      for (const v of item.variations || []) { await add({ ...v, type: v.type || item.type }, last); variations++ }
+    } catch (e) { throw new Error(`Question ${idx + 1}: ${e.message}`) }
+  }
+  return { questions: parents, variations }
+}
+
+// ---------- pool export ----------
+export async function exportPool(poolId) {
+  const pool = await db.pools.get(poolId)
+  const cats = await db.categories.where('pool_id').equals(poolId).toArray()
+  const catName = Object.fromEntries(cats.map((c) => [c.id, c.name]))
+  const all = await db.questions.where('pool_id').equals(poolId).sortBy('id')
+  const clean = (q) => ({ type: q.type, body_md: q.body_md, options: q.options, answer: q.answer, points: q.points, tags: q.tags })
+  const questions = all.filter((q) => q.parent_id == null).map((p) => ({
+    ...clean(p), category: catName[p.category_id], variations: all.filter((v) => v.parent_id === p.id).map(clean),
+  }))
+  const assets = {}
+  for (const id of assetIdsIn(JSON.stringify(questions))) {
+    const a = await db.assets.get(id)
+    if (a) assets[id] = { filename: a.filename, mime: a.mime, data: bufToB64(a.data) }
+  }
+  return { format: 'exam-maker-pool', version: 1, name: pool.name, categories: cats.map((c) => c.name).sort(), questions, assets }
+}
