@@ -165,7 +165,7 @@ onMounted(reload)
       <div v-for="q in questions" :key="q.id" class="qrow" :data-question-id="q.id" :class="{ 'qrow-selected': selectedId === q.id }">
         <div class="qrow-head" tabindex="0" @click="selectQuestion(q.id)" @keydown.enter="selectQuestion(q.id)">
           <button class="btn quiet sm icon" :title="expanded.has(q.id) ? 'Collapse question' : 'Expand question'" @click.stop="toggle(q.id)"><Icon name="right" :size="14" class="chev" :class="{ open: expanded.has(q.id) }" /></button>
-          <div class="qrow-text">
+          <div class="qrow-text" @dblclick.stop="editQuestion(q)">
             <div class="clamp" v-html="rowPreview(q.body_md)"></div>
             <div class="qrow-meta">
               <span class="badge" :class="`t-${q.type}`">{{ TYPE_LABEL[q.type] }}</span>
@@ -195,12 +195,12 @@ onMounted(reload)
             <button class="btn sm" @click.stop="editQuestion(q)"><Icon name="edit" :size="14" /> Edit</button>
             <button class="btn sm quiet icon" title="Delete question" @click.stop="remove(q, false)"><Icon name="trash" :size="14" /></button>
           </div>
-          <div class="sheet"><QuestionBlock :q="q" :show-key="showKey" /></div>
+          <div class="sheet" @dblclick.stop="editQuestion(q)"><QuestionBlock :q="q" :show-key="showKey" /></div>
           <div v-for="(v, i) in q.variations" :key="v.id" class="variation">
             <div class="var-head"><span class="badge blue">Variation {{ i + 1 }}</span><span class="grow"></span>
               <button class="btn sm" @click.stop="editQuestion(v)"><Icon name="edit" :size="14" /> Edit</button>
               <button class="btn sm quiet icon" title="Delete variation" @click.stop="remove(v, true)"><Icon name="trash" :size="14" /></button></div>
-            <div class="sheet" style="margin-top:0"><QuestionBlock :q="v" :show-key="showKey" /></div>
+            <div class="sheet" style="margin-top:0" @dblclick.stop="editQuestion(v)"><QuestionBlock :q="v" :show-key="showKey" /></div>
           </div>
         </article>
       </div>

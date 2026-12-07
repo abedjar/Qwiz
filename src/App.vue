@@ -1,5 +1,5 @@
 <script setup>
-import { onMounted, ref, watch } from 'vue'
+import { onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { library, refreshLibrary, backup, backupLabel, backupStale, markBackup } from './store'
 import { exportBackup } from './files'
@@ -19,9 +19,17 @@ const sidebarPools = ref([])
 function togglePool(id) { const next = new Set(openPools.value); next.has(id) ? next.delete(id) : next.add(id); openPools.value = next }
 async function loadSidebarPools() { sidebarPools.value = await Promise.all(library.pools.map((p) => api.get(`/pools/${p.id}`))) }
 async function refreshSidebar() { await refreshLibrary(); await loadSidebarPools() }
-function collapseSidebar() { sidebarCollapsed.value = true; sidebarRearm.value = true }
+function collapseSidebar() { sidebarCollapsed.value = true; sidebarHovered.value = false; sidebarRearm.value = true }
 function showSidebar() { sidebarCollapsed.value = false; sidebarRearm.value = false }
-function sidebarLeave() { sidebarHovered.value = false; sidebarRearm.value = false }
+function sidebarButtonLabel() {
+  if (!sidebarCollapsed.value) return 'Hide sidebar'
+  return sidebarHovered.value && !sidebarRearm.value ? 'Keep sidebar open' : 'Show sidebar'
+}
+function toggleSidebar() { sidebarCollapsed.value ? showSidebar() : collapseSidebar() }
+function sidebarLeave() { sidebarHovered.value = false }
+function rearmSidebarAfterPointerMoves(event) {
+  if (sidebarCollapsed.value && sidebarRearm.value && event.clientX > 44) sidebarRearm.value = false
+}
 
 async function newPool() {
   const name = await promptDialog({ title: 'New question pool', label: 'Name', placeholder: 'e.g. Data Structures II', confirm: 'Create pool' })
@@ -36,7 +44,8 @@ async function newExam() {
 async function backupNow() {
   try { const { blob, filename } = await exportBackup(); saveBlob(blob, filename); markBackup(); toast('Backup downloaded') } catch (e) { toast(e.message, 'error') }
 }
-onMounted(refreshSidebar)
+onMounted(() => { refreshSidebar(); window.addEventListener('pointermove', rearmSidebarAfterPointerMoves) })
+onBeforeUnmount(() => window.removeEventListener('pointermove', rearmSidebarAfterPointerMoves))
 watch(() => route.fullPath, refreshSidebar)
 watch(() => library.pools, loadSidebarPools)
 </script>
@@ -45,9 +54,8 @@ watch(() => library.pools, loadSidebarPools)
   <router-view v-if="route.name === 'print'" />
   <div v-else class="app" :class="{ 'sidebar-collapsed': sidebarCollapsed }">
     <aside class="side" :class="{ collapsed: sidebarCollapsed, revealed: sidebarCollapsed && sidebarHovered && !sidebarRearm }" @mouseenter="sidebarHovered = true" @mouseleave="sidebarLeave">
-      <button v-if="sidebarCollapsed" class="sidebar-reveal" aria-label="Show sidebar" @click="showSidebar"><Icon name="panel" /></button>
       <router-link to="/" class="brand"><span class="brand-mark"><Icon name="check" :size="18" /></span><span>Qwiz</span></router-link>
-      <button v-if="!sidebarCollapsed" class="sidebar-toggle btn quiet sm" title="Hide sidebar" @click="collapseSidebar"><Icon name="panel" :size="14" /> Hide sidebar</button>
+      <button class="sidebar-toggle btn quiet sm" :aria-label="sidebarButtonLabel()" :title="sidebarButtonLabel()" @click="toggleSidebar"><Icon name="panel" :size="14" /><span>{{ sidebarButtonLabel() }}</span></button>
       <div class="side-scroll">
         <div class="side-h"><span>Question pools</span><button class="btn quiet sm icon" title="New pool" aria-label="New pool" @click="newPool"><Icon name="plus" :size="14" /></button></div>
         <div v-for="p in sidebarPools" :key="p.id" class="pool-nav">

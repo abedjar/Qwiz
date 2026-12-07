@@ -6,7 +6,7 @@ import Icon from './Icon.vue'
 import Segmented from './Segmented.vue'
 import QuestionBlock from './QuestionBlock.vue'
 
-const props = defineProps({ draft: Object, categories: Array })
+const props = defineProps({ draft: Object, categories: Array, local: Boolean })
 const emit = defineEmits(['saved', 'cancel'])
 
 const TYPES = [
@@ -27,11 +27,20 @@ const opts = ref(
 const tfAnswer = ref(d.type === 'tf' ? !!d.answer : true)
 const blanks = ref(d.type === 'fill_blank' && d.answer?.length ? d.answer.map((t) => mk(t)) : [mk()])
 const essayAnswer = ref(d.type === 'essay' ? d.answer || '' : '')
+const showSelectAllHint = ref(d.show_select_all_hint !== false)
+const answerLines = ref(Math.min(40, Math.max(1, Number(d.answer_lines) || 8)))
+const answerSpace = ref(d.answer_space === 'blank' ? 'blank' : 'lines')
+const pageBreakAfterAnswer = ref(!!d.page_break_after_answer)
 const error = ref('')
 const saving = ref(false)
 const bodyEl = ref(null)
 const isVariation = computed(() => !!f.parent_id)
 const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+const blankCount = computed(() => (String(f.body_md || '').match(/_{4,}/g) || []).length)
+const acceptedAnswerCount = computed(() => blanks.value.filter((answer) => answer.text.trim()).length)
+const blankCountMismatch = computed(() => f.type === 'fill_blank' && blankCount.value !== acceptedAnswerCount.value)
+
+watch(answerSpace, (mode) => { if (mode !== 'lines') pageBreakAfterAnswer.value = false })
 
 watch(() => f.type, (t) => {
   while (opts.value.length < 2) opts.value.push(mk())
@@ -51,17 +60,28 @@ function payload() {
     p.answer = f.type === 'mcq' ? (idx.length ? idx[0] : -1) : idx
   } else if (f.type === 'tf') p.answer = tfAnswer.value
   else if (f.type === 'fill_blank') p.answer = blanks.value.map((b) => b.text)
-  else p.answer = essayAnswer.value
+  else {
+    p.answer = essayAnswer.value
+    p.answer_lines = Math.min(40, Math.max(1, Number(answerLines.value) || 8))
+    p.answer_space = answerSpace.value
+    p.page_break_after_answer = pageBreakAfterAnswer.value
+  }
+  if (f.type === 'mcq_multi') p.show_select_all_hint = showSelectAllHint.value
   return p
 }
 const preview = computed(() => { const p = payload(); return { ...p, options: p.options.map((o) => o.trim() ? o : '*(empty option)*') } })
 
 async function save(another = false) {
   error.value = ''
+  if (blankCountMismatch.value) {
+    error.value = `This question has ${blankCount.value} blank${blankCount.value === 1 ? '' : 's'} but ${acceptedAnswerCount.value} accepted answer${acceptedAnswerCount.value === 1 ? '' : 's'}. Add or remove answers so the counts match.`
+    return
+  }
   saving.value = true
   try {
     const body = payload()
-    const saved = f.id ? await api.put(`/questions/${f.id}`, body) : await api.post('/questions', body)
+    const saved = props.local ? { ...body, id: f.id, parent_id: f.parent_id, pool_id: f.pool_id, category_id: f.category_id }
+      : f.id ? await api.put(`/questions/${f.id}`, body) : await api.post('/questions', body)
     emit('saved', saved, another)
   } catch (e) { error.value = e.message } finally { saving.value = false }
 }
@@ -102,7 +122,8 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKey))
     <section class="panel" role="dialog" aria-modal="true">
       <header>
         <h2>{{ f.id ? 'Edit question' : isVariation ? 'New variation' : 'New question' }}</h2>
-        <span v-if="isVariation" class="badge blue">Variation of a question in this pool</span>
+        <span v-if="local" class="badge blue">Editing this exam’s saved copy</span>
+        <span v-else-if="isVariation" class="badge blue">Variation of a question in this pool</span>
         <span class="grow"></span>
         <Segmented v-model="f.type" :options="TYPES" />
         <button class="btn quiet icon" title="Close (Esc)" aria-label="Close" @click="emit('cancel')"><Icon name="x" /></button>
@@ -112,7 +133,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKey))
         <div class="panel-col">
           <div class="meta-grid" style="margin-bottom:16px">
             <label class="field"><span>Category</span>
-              <select v-model="f.category_id" :disabled="isVariation"><option v-for="c in categories" :key="c.id" :value="c.id">{{ c.name }}</option></select></label>
+              <select v-model="f.category_id" :disabled="isVariation || local"><option v-for="c in categories" :key="c.id" :value="c.id">{{ c.name }}</option></select></label>
             <label class="field"><span>Marks</span><input type="number" v-model="f.points" min="0" step="0.5" /></label>
             <label class="field"><span>Tags</span><input type="text" v-model="tagsText" placeholder="hashing, midterm" /></label>
           </div>
@@ -129,6 +150,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKey))
           <div v-if="f.type === 'mcq' || f.type === 'mcq_multi'" style="margin-top:18px">
             <h3>Options</h3>
             <p class="hint">Click the circle to mark the correct {{ f.type === 'mcq' ? 'answer' : 'answers' }}. Press Enter for a new option; drag ⠿ to reorder.</p>
+            <label v-if="f.type === 'mcq_multi'" class="check select-all-hint-check"><input type="checkbox" v-model="showSelectAllHint" /> Show “Select all that apply.”</label>
             <draggable v-model="opts" item-key="k" handle=".grip">
               <template #item="{ element: o, index }">
                 <div class="opt">
@@ -151,15 +173,24 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKey))
           <div v-else-if="f.type === 'fill_blank'" style="margin-top:18px">
             <h3>Accepted answers</h3>
             <p class="hint">One answer per blank, in order.</p>
+            <p v-if="blankCountMismatch" class="err blank-count-warning" role="status" aria-live="polite">{{ blankCount }} blank{{ blankCount === 1 ? '' : 's' }} in the question, {{ acceptedAnswerCount }} accepted answer{{ acceptedAnswerCount === 1 ? '' : 's' }}. Make the counts match before saving.</p>
             <div v-for="(b, i) in blanks" :key="b.k" class="opt">
               <span class="letter">{{ i + 1 }}</span><input type="text" v-model="b.text" />
-              <button type="button" class="btn quiet sm icon" :disabled="blanks.length <= 1" @click="blanks.splice(i, 1)"><Icon name="x" :size="14" /></button>
+              <button type="button" class="btn quiet sm icon" title="Remove accepted answer" @click="blanks.splice(i, 1)"><Icon name="x" :size="14" /></button>
             </div>
             <button type="button" class="btn sm" @click="blanks.push(mk())"><Icon name="plus" :size="14" /> Add answer</button>
           </div>
 
-          <label v-else class="field" style="margin-top:18px"><span>Model answer and marking notes (Markdown)</span>
-            <textarea v-model="essayAnswer" class="code" rows="5"></textarea></label>
+          <div v-else style="margin-top:18px">
+            <h3>Answer space</h3>
+            <div class="essay-space-controls">
+              <label class="field"><span>Format</span><Segmented v-model="answerSpace" :options="[{ value: 'lines', label: 'Lines' }, { value: 'blank', label: 'Blank' }]" small /></label>
+              <label class="field"><span>{{ answerSpace === 'lines' ? 'Number of lines' : 'Blank space (lines)' }}</span><input type="number" v-model.number="answerLines" min="1" max="40" step="1" /></label>
+            </div>
+            <label class="check essay-page-break"><input type="checkbox" v-model="pageBreakAfterAnswer" :disabled="answerSpace !== 'lines'" /> Add a page break after the lines</label>
+            <label class="field essay-model-answer"><span>Model answer and marking notes (Markdown)</span>
+              <textarea v-model="essayAnswer" class="code" rows="5"></textarea></label>
+          </div>
         </div>
 
         <div class="panel-col preview">

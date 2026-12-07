@@ -1,6 +1,7 @@
 // Domain logic (validation, forms, document builder, Markdown export, import/export). Runs entirely in the browser.
 import { db } from './db'
 import { rngFrom, shuffle } from './rng'
+import { answerOptionLabel, DEFAULT_APPEARANCE_SETTINGS, optionLabel, questionNumber } from './formatting'
 
 export const TYPES = ['essay', 'mcq', 'mcq_multi', 'tf', 'fill_blank']
 export const OPTION_TYPES = ['mcq', 'mcq_multi']
@@ -10,8 +11,11 @@ export const DEFAULT_FRONT = {
   total_marks: '', logo_asset: null, instructions_md: '',
 }
 export const DEFAULT_SETTINGS = {
-  shuffle_options: true, essay_lines: 8, page_size: 'Letter', front_page_separate: false,
+  shuffle_questions: false, shuffle_options: true, essay_lines: 8, page_size: 'Letter', front_page_separate: false,
+  margins_synced: false,
   page_numbers: true, show_points: true, student_fields: true,
+  page_margin_top: 0.75, page_margin_right: 0.8, page_margin_bottom: 0.85, page_margin_left: 0.8,
+  ...DEFAULT_APPEARANCE_SETTINGS,
 }
 export const fmt = (x) => (Number.isInteger(+x) ? String(+x) : String(Math.round(+x * 100) / 100))
 export const ASSET_RE = /asset:(\d+)/g
@@ -52,7 +56,14 @@ export function normalizeQuestion(data) {
     if (typeof answer === 'string') answer = answer.split('|')
     answer = (answer || []).map((a) => String(a).trim()).filter(Boolean)
   } else answer = String(answer ?? '')
-  return { type: t, body_md: body, options, answer, points, tags }
+  const normalized = { type: t, body_md: body, options, answer, points, tags }
+  if (t === 'mcq_multi') normalized.show_select_all_hint = data.show_select_all_hint !== false
+  if (t === 'essay') {
+    normalized.answer_lines = Math.min(40, Math.max(1, Math.round(Number(data.answer_lines) || 8)))
+    normalized.answer_space = data.answer_space === 'blank' ? 'blank' : 'lines'
+    normalized.page_break_after_answer = Boolean(data.page_break_after_answer)
+  }
+  return normalized
 }
 
 export const insertQuestion = (poolId, categoryId, norm, parentId = null) =>
@@ -96,24 +107,27 @@ export async function storeAssetsFromExport(assets) {
 
 // ---------- forms (versions) ----------
 // Forms rotate through question variations; per-item choice orders can apply to every form.
-export async function generateVersions(examId, count, seed) {
+export async function generateVersions(examId, count, seed, options = {}) {
   return db.transaction('rw', db.exams, db.exam_items, db.questions, db.exam_versions, async () => {
     const exam = await db.exams.get(examId)
-    const settings = { ...DEFAULT_SETTINGS, ...exam.settings }
-    const items = (await db.exam_items.where('exam_id').equals(examId).sortBy('position')).filter((i) => i.kind === 'question' && i.question_id)
+    const settings = { ...DEFAULT_SETTINGS, ...exam.settings,
+      shuffle_questions: options.shuffleQuestions ?? exam.settings?.shuffle_questions ?? DEFAULT_SETTINGS.shuffle_questions,
+      shuffle_options: options.shuffleOptions ?? exam.settings?.shuffle_options ?? DEFAULT_SETTINGS.shuffle_options }
+    const allItems = await db.exam_items.where('exam_id').equals(examId).sortBy('position')
+    const items = allItems.filter((i) => i.kind === 'question' && i.question_id)
     const labels = Array.from({ length: count }, (_, i) => LETTERS[i])
-    const plans = Object.fromEntries(labels.map((l) => [l, {}]))
+    const plans = Object.fromEntries(labels.map((l) => [l, { __question_orders: {} }]))
     let short = 0
     for (const it of items) {
-      const base = await db.questions.get(it.question_id)
+      const base = it.snapshot?.base || await db.questions.get(it.question_id)
       if (!base) continue
-      const kids = (await db.questions.where('parent_id').equals(base.id).sortBy('id')).map((k) => k.id)
-      const cands = [base.id, ...shuffle(kids, rngFrom(`${seed}:slot:${it.id}`))]
+      const kids = it.snapshot?.variations || (await db.questions.where('parent_id').equals(base.id).sortBy('id'))
+      const cands = [base.id, ...shuffle(kids, rngFrom(`${seed}:slot:${it.id}`)).map((k) => k.id)]
       if (cands.length < count) short++
       for (let i = 0; i < labels.length; i++) {
         const qid = cands[i % cands.length]
         const entry = { qid }
-        const q = await db.questions.get(qid)
+        const q = qid === base.id ? base : kids.find((k) => k.id === qid) || await db.questions.get(qid)
         if ((it.payload?.choice_order || (i > 0 && settings.shuffle_options)) && OPTION_TYPES.includes(q.type)) {
           if (it.payload?.choice_order?.length === q.options.length) {
             entry.order = it.payload.choice_order.slice()
@@ -125,8 +139,18 @@ export async function generateVersions(examId, count, seed) {
         plans[labels[i]][String(it.id)] = entry
       }
     }
+    const partIds = [null, ...(exam.sections || []).map((section) => section.id)]
+    for (const partId of partIds) {
+      const partKey = partId ?? '__unassigned'
+      const questionIds = allItems.filter((item) => item.kind === 'question' && (item.section_id ?? null) === partId).map((item) => item.id)
+      for (let i = 0; i < labels.length; i++) {
+        plans[labels[i]].__question_orders[partKey] = settings.shuffle_questions && i > 0
+          ? shuffle(questionIds, rngFrom(`${seed}:${labels[i]}:part:${partKey}`)) : questionIds.slice()
+      }
+    }
     await db.exam_versions.where('exam_id').equals(examId).delete()
     for (const label of labels) await db.exam_versions.add({ exam_id: examId, label, seed, data: plans[label] })
+    await db.exams.update(examId, { settings, forms_stale: false })
     return short
   })
 }
@@ -152,13 +176,15 @@ export async function buildDocument(examId, versionId = null) {
       const entry = plan[String(it.id)] || {}
       let q = null
       for (const qid of [entry.qid, it.question_id]) {
-        if (qid) q = await db.questions.get(qid)
+        if (qid && it.snapshot) q = [it.snapshot.base, ...(it.snapshot.variations || [])].find((x) => x.id === qid) || null
+        if (qid && !q) q = await db.questions.get(qid)
         if (q) break
       }
       if (!q) continue
       let opts = q.options
       let ans = q.answer
-      const order = it.payload?.choice_order || entry.order
+      const fixedOrder = it.payload?.choice_order
+      const order = fixedOrder?.length === opts.length ? fixedOrder : entry.order
       if (order && OPTION_TYPES.includes(q.type) && order.length === opts.length) {
         opts = order.map((i) => opts[i])
         ans = q.type === 'mcq' ? (order.includes(ans) ? order.indexOf(ans) : null)
@@ -167,17 +193,47 @@ export async function buildDocument(examId, versionId = null) {
       n++
       total += q.points
       blocks.push({ kind: 'question', item_id: it.id, base_id: it.question_id, number: n, id: q.id, type: q.type,
-        body_md: q.body_md, options: opts, answer: ans, points: q.points })
+        body_md: q.body_md, options: opts, answer: ans, points: q.points, answer_lines: q.answer_lines,
+        answer_space: q.answer_space, page_break_after_answer: q.page_break_after_answer,
+        show_select_all_hint: q.show_select_all_hint })
     } else if (it.kind === 'instructions') blocks.push({ kind: 'instructions', item_id: it.id, body_md: it.payload?.text || '' })
     else if (it.kind === 'page_break') blocks.push({ kind: 'page_break', item_id: it.id })
   }
-  return { exam: { id: exam.id, title: exam.title }, front_matter: fm, settings, version: label, total_points: total, blocks }
+  const sections = exam.sections || []
+  const makePart = (section, partBlocks, number = null) => ({ id: section?.id ?? null, title: section?.title || '', number, blocks: partBlocks })
+  const parts = []
+  const unassigned = blocks.filter((b) => items.find((it) => it.id === b.item_id)?.section_id == null)
+  if (unassigned.length || !sections.length) parts.push(makePart(null, unassigned))
+  for (const [sectionIndex, section] of sections.entries()) {
+    const sectionBlocks = blocks.filter((b) => items.find((it) => it.id === b.item_id)?.section_id === section.id)
+    const order = plan.__question_orders?.[section.id]
+    if (order?.length) {
+      const questions = order.map((itemId) => sectionBlocks.find((block) => block.item_id === itemId)).filter((block) => block?.kind === 'question')
+      let nextQuestion = 0
+      parts.push(makePart(section, sectionBlocks.map((block) => block.kind === 'question' ? questions[nextQuestion++] || block : block), sectionIndex + 1))
+    } else parts.push(makePart(section, sectionBlocks, sectionIndex + 1))
+  }
+  const unassignedOrder = plan.__question_orders?.__unassigned
+  if (unassignedOrder?.length && parts[0]?.id == null) {
+    const partBlocks = parts[0].blocks
+    const questions = unassignedOrder.map((itemId) => partBlocks.find((block) => block.item_id === itemId)).filter((block) => block?.kind === 'question')
+    let nextQuestion = 0
+    parts[0].blocks = partBlocks.map((block) => block.kind === 'question' ? questions[nextQuestion++] || block : block)
+  }
+  let displayNumber = 0
+  for (const part of parts) for (const block of part.blocks) if (block.kind === 'question') block.number = ++displayNumber
+  return { exam: { id: exam.id, title: exam.title }, front_matter: fm, settings, version: label, total_points: total, blocks, parts }
 }
 
-export function answerText(b) {
+export function partTitle(part) {
+  const title = String(part?.title || '').replace(/^part\s+\d+\s*(?:[—:-]\s*)?/i, '').trim()
+  return part?.number ? `Part ${part.number}${title ? ` — ${title}` : ''}` : title
+}
+
+export function answerText(b, settings = {}) {
   const a = b.answer
-  if (b.type === 'mcq') return Number.isInteger(a) ? LETTERS[a] : '?'
-  if (b.type === 'mcq_multi') return (a || []).map((i) => LETTERS[i]).join(', ')
+  if (b.type === 'mcq') return Number.isInteger(a) ? answerOptionLabel(a, settings.option_label_style) : '?'
+  if (b.type === 'mcq_multi') return (a || []).map((i) => answerOptionLabel(i, settings.option_label_style)).join(', ')
   if (b.type === 'tf') return a ? 'True' : 'False'
   if (b.type === 'fill_blank') return (a || []).join(' | ')
   return a || ''
@@ -209,20 +265,32 @@ export async function toMarkdown(doc, key = false) {
   L.push('', '---', '')
   const PB = '<div style="page-break-after: always;"></div>'
   if (st.front_page_separate) L.push(PB, '')
-  for (const b of doc.blocks) {
+  const exportBlocks = []
+  for (const part of (doc.parts || [{ id: null, title: '', blocks: doc.blocks }])) {
+    if (part.id) exportBlocks.push({ kind: 'part_heading', title: partTitle(part) })
+    exportBlocks.push(...part.blocks)
+  }
+  for (const b of exportBlocks) {
+    if (b.kind === 'part_heading') { L.push(`## ${b.title}`, ''); continue }
     if (b.kind === 'page_break') L.push(PB, '')
     else if (b.kind === 'instructions') L.push(rw(b.body_md).trim(), '')
     else {
       const marks = st.show_points ? ` *(${fmt(b.points)} mark${b.points === 1 ? '' : 's'})*` : ''
-      L.push(`**${b.number}.**${marks}`, '', rw(b.body_md).trim(), '')
+      L.push(`**${questionNumber(b.number, st)}**${marks}`, '', rw(b.body_md).trim(), '')
       if (OPTION_TYPES.includes(b.type)) {
-        if (b.type === 'mcq_multi') L.push('*Select all that apply.*', '')
-        b.options.forEach((o, i) => L.push(`- **${LETTERS[i]}.** ${rw(o)}`))
+        if (b.type === 'mcq_multi' && b.show_select_all_hint !== false) L.push('*Select all that apply.*', '')
+        b.options.forEach((o, i) => L.push(`- **${optionLabel(i, st.option_label_style)}** ${rw(o)}`))
         L.push('')
       } else if (b.type === 'tf') L.push('☐ True  ☐ False', '')
       if (key) {
         if (b.type === 'essay') L.push('> **Model answer:**', '>', ...rw(b.answer).split('\n').map((ln) => '> ' + ln), '')
-        else L.push(`**Answer:** ${answerText(b)}`, '')
+        else L.push(`**Answer:** ${answerText(b, st)}`, '')
+      }
+      if (!key && b.type === 'essay') {
+        const lines = Math.max(1, Number(b.answer_lines) || st.essay_lines || 8)
+        if (b.answer_space === 'blank') L.push(`<div style="height:${lines * 1.7}em"></div>`, '')
+        else L.push(Array.from({ length: lines }, () => '____________________________________________________________  ').join('  \n'), '')
+        if (b.page_break_after_answer) L.push(PB, '')
       }
     }
   }
@@ -307,7 +375,9 @@ export async function exportPool(poolId) {
   const cats = await db.categories.where('pool_id').equals(poolId).toArray()
   const catName = Object.fromEntries(cats.map((c) => [c.id, c.name]))
   const all = await db.questions.where('pool_id').equals(poolId).sortBy('id')
-  const clean = (q) => ({ type: q.type, body_md: q.body_md, options: q.options, answer: q.answer, points: q.points, tags: q.tags })
+  const clean = (q) => ({ type: q.type, body_md: q.body_md, options: q.options, answer: q.answer, points: q.points, tags: q.tags,
+    ...(q.type === 'mcq_multi' ? { show_select_all_hint: q.show_select_all_hint } : {}),
+    ...(q.type === 'essay' ? { answer_lines: q.answer_lines, answer_space: q.answer_space, page_break_after_answer: q.page_break_after_answer } : {}) })
   const questions = all.filter((q) => q.parent_id == null).map((p) => ({
     ...clean(p), category: catName[p.category_id], variations: all.filter((v) => v.parent_id === p.id).map(clean),
   }))

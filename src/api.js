@@ -64,7 +64,6 @@ route('PUT', '/pools/:id', async ({ params, body }) => {
 route('DELETE', '/pools/:id', ({ params }) =>
   db.transaction('rw', db.pools, db.categories, db.questions, db.exam_items, async () => {
     const ids = await db.questions.where('pool_id').equals(params.id).primaryKeys()
-    await db.exam_items.where('question_id').anyOf(ids).delete()
     await db.questions.bulkDelete(ids)
     await db.categories.where('pool_id').equals(params.id).delete()
     await db.pools.delete(params.id)
@@ -132,7 +131,6 @@ route('PUT', '/questions/:id', async ({ params, body }) => {
 route('DELETE', '/questions/:id', ({ params }) =>
   db.transaction('rw', db.questions, db.exam_items, async () => {
     const ids = [params.id, ...(await db.questions.where('parent_id').equals(params.id).primaryKeys())]
-    await db.exam_items.where('question_id').anyOf(ids).delete()
     await db.questions.bulkDelete(ids)
     return null
   }))
@@ -164,17 +162,30 @@ async function loadItems(examId) {
   const items = await db.exam_items.where('exam_id').equals(examId).sortBy('position')
   const out = []
   for (const it of items) {
-    const d = { id: it.id, kind: it.kind, question_id: it.question_id ?? null, payload: it.payload || {} }
+    const d = { id: it.id, kind: it.kind, question_id: it.question_id ?? null, section_id: it.section_id ?? null, payload: it.payload || {}, snapshot: it.snapshot || null }
     if (it.question_id) {
-      const q = await db.questions.get(it.question_id)
-      d.question = q ? { id: q.id, type: q.type, body_md: q.body_md, points: q.points, pool_id: q.pool_id } : null
-      d.variations = await db.questions.where('parent_id').equals(it.question_id).count()
+      const live = await db.questions.get(it.question_id)
+      if (!d.snapshot && live) {
+        d.snapshot = await snapshotQuestion(it.question_id)
+        await db.exam_items.update(it.id, { snapshot: d.snapshot })
+      }
+      const q = d.snapshot?.base || live
+      d.snapshot = d.snapshot || null
+      d.question = q ? { id: q.id, type: q.type, body_md: q.body_md, points: q.points, pool_id: q.pool_id, category_id: q.category_id } : null
+      d.variations = d.snapshot?.variations?.length ?? 0
     }
     out.push(d)
   }
   return out
 }
-const examOut = (e) => ({ id: e.id, title: e.title, front_matter: { ...L.DEFAULT_FRONT, ...e.front_matter }, settings: { ...L.DEFAULT_SETTINGS, ...e.settings } })
+async function snapshotQuestion(questionId) {
+  const base = await db.questions.get(questionId)
+  if (!base || base.parent_id != null) return null
+  const variations = await db.questions.where('parent_id').equals(base.id).sortBy('id')
+  const plain = (q) => ({ ...q })
+  return { base: plain(base), variations: variations.map(plain) }
+}
+const examOut = (e) => ({ id: e.id, title: e.title, front_matter: { ...L.DEFAULT_FRONT, ...e.front_matter }, settings: { ...L.DEFAULT_SETTINGS, ...e.settings }, sections: e.sections || [], forms_stale: !!e.forms_stale })
 const listVersions = async (examId) =>
   (await db.exam_versions.where('exam_id').equals(examId).toArray()).sort((a, b) => a.label.localeCompare(b.label)).map(({ id, label, seed }) => ({ id, label, seed }))
 
@@ -188,7 +199,7 @@ route('GET', '/exams', async () => {
 })
 route('POST', '/exams', async ({ body }) => {
   if (!body.title?.trim()) throw new Error('Give the exam a title.')
-  const id = await db.exams.add({ title: body.title.trim(), front_matter: body.front_matter || {}, settings: body.settings || {} })
+  const id = await db.exams.add({ title: body.title.trim(), front_matter: body.front_matter || {}, settings: body.settings || {}, sections: [], forms_stale: false })
   return examOut(await db.exams.get(id))
 })
 route('GET', '/exams/:id', async ({ params }) => {
@@ -196,8 +207,10 @@ route('GET', '/exams/:id', async ({ params }) => {
   return { ...examOut(e), items: await loadItems(e.id), versions: await listVersions(e.id) }
 })
 route('PUT', '/exams/:id', async ({ params, body }) => {
-  need(await db.exams.get(params.id), 'Exam')
-  await db.exams.update(params.id, { title: body.title?.trim() || 'Untitled exam', front_matter: body.front_matter, settings: body.settings })
+  const old = need(await db.exams.get(params.id), 'Exam')
+  const changedStructure = JSON.stringify(old.sections || []) !== JSON.stringify(body.sections || old.sections || []) || old.settings?.shuffle_options !== body.settings?.shuffle_options
+  const hasForms = await db.exam_versions.where('exam_id').equals(params.id).count()
+  await db.exams.update(params.id, { title: body.title?.trim() || 'Untitled exam', front_matter: body.front_matter, settings: body.settings, sections: body.sections ?? old.sections ?? [], ...(changedStructure && hasForms ? { forms_stale: true } : {}) })
   return examOut(await db.exams.get(params.id))
 })
 route('DELETE', '/exams/:id', ({ params }) =>
@@ -211,47 +224,63 @@ route('DELETE', '/exams/:id', ({ params }) =>
 // Replace the ordered item list. Existing ids are kept so generated forms stay valid after reordering.
 route('PUT', '/exams/:id/items', async ({ params, body }) => {
   need(await db.exams.get(params.id), 'Exam')
-  await db.transaction('rw', db.exam_items, db.questions, async () => {
-    const existing = new Set(await db.exam_items.where('exam_id').equals(params.id).primaryKeys())
+  const hadForms = await db.exam_versions.where('exam_id').equals(params.id).count()
+  await db.transaction('rw', db.exam_items, db.questions, db.exams, async () => {
+    const oldRows = await db.exam_items.where('exam_id').equals(params.id).toArray()
+    const existing = new Set(oldRows.map((r) => r.id))
+    const oldById = new Map(oldRows.map((r) => [r.id, r]))
     const keep = new Set(body.filter((i) => existing.has(i.id)).map((i) => i.id))
     await db.exam_items.bulkDelete([...existing].filter((id) => !keep.has(id)))
     for (const [pos, it] of body.entries()) {
       if (!['question', 'instructions', 'page_break'].includes(it.kind)) throw new Error(`Unknown item kind: ${it.kind}`)
       const qid = it.kind === 'question' ? it.question_id : null
-      if (it.kind === 'question') {
-        const q = await db.questions.get(qid)
-        if (!q || q.parent_id != null) throw new Error('Question not found')
-      }
-      const rec = { exam_id: params.id, position: pos, kind: it.kind, question_id: qid, payload: it.payload || {} }
+      let snapshot = it.snapshot || oldById.get(it.id)?.snapshot || null
+      if (it.kind === 'question' && !snapshot) snapshot = await snapshotQuestion(qid)
+      if (it.kind === 'question' && !snapshot?.base) throw new Error('Question not found')
+      const rec = { exam_id: params.id, position: pos, kind: it.kind, question_id: qid, section_id: it.section_id ?? null, payload: it.payload || {}, ...(snapshot ? { snapshot } : {}) }
       if (existing.has(it.id)) await db.exam_items.update(it.id, rec)
       else await db.exam_items.add(rec)
     }
+    if (hadForms) await db.exams.update(params.id, { forms_stale: true })
   })
   return loadItems(params.id)
 })
 route('POST', '/exams/:id/add-random', async ({ params, body }) => {
   need(await db.exams.get(params.id), 'Exam')
-  await db.transaction('rw', db.exam_items, db.questions, async () => {
+  const hadForms = await db.exam_versions.where('exam_id').equals(params.id).count()
+  await db.transaction('rw', db.exam_items, db.questions, db.exams, async () => {
     const items = await db.exam_items.where('exam_id').equals(params.id).toArray()
     const used = new Set(items.map((i) => i.question_id).filter(Boolean))
     const pool = (await db.questions.where('pool_id').equals(body.pool_id).toArray())
       .filter((q) => q.parent_id == null && !used.has(q.id) && (!body.category_id || q.category_id === body.category_id))
     const picked = shuffle(pool).slice(0, Math.max(body.count || 0, 0))
     let pos = items.reduce((m, i) => Math.max(m, i.position), -1) + 1
-    for (const q of picked) await db.exam_items.add({ exam_id: params.id, position: pos++, kind: 'question', question_id: q.id, payload: {} })
+    for (const q of picked) await db.exam_items.add({ exam_id: params.id, position: pos++, kind: 'question', question_id: q.id, section_id: body.section_id ?? null, payload: {}, snapshot: await snapshotQuestion(q.id) })
+    if (picked.length && hadForms) await db.exams.update(params.id, { forms_stale: true })
   })
+  return loadItems(params.id)
+})
+route('POST', '/exams/:id/items/:itemId/refresh-source', async ({ params }) => {
+  const item = need(await db.exam_items.get(params.itemId), 'Exam question')
+  if (item.exam_id !== params.id) throw new Error('Exam question not found')
+  const snapshot = await snapshotQuestion(item.question_id)
+  if (!snapshot) throw new Error('Source question no longer exists in the pool.')
+  await db.exam_items.update(item.id, { snapshot })
+  if (await db.exam_versions.where('exam_id').equals(params.id).count()) await db.exams.update(params.id, { forms_stale: true })
   return loadItems(params.id)
 })
 route('POST', '/exams/:id/versions/generate', async ({ params, body }) => {
   need(await db.exams.get(params.id), 'Exam')
+  await loadItems(params.id)
   const count = body.count ?? 2
   if (!(count >= 1 && count <= 8)) throw new Error('Choose between 1 and 8 forms.')
   const seed = body.seed ?? Math.floor(Math.random() * 1e9) + 1
-  const short = await L.generateVersions(params.id, count, seed)
+  const short = await L.generateVersions(params.id, count, seed, { shuffleQuestions: body.shuffle_questions, shuffleOptions: body.shuffle_options })
   return { versions: await listVersions(params.id), slots_without_enough_variations: short }
 })
 route('DELETE', '/exams/:id/versions', async ({ params }) => { await db.exam_versions.where('exam_id').equals(params.id).delete(); return null })
 route('GET', '/exams/:id/document', async ({ params, query }) => {
   need(await db.exams.get(params.id), 'Exam')
+  await loadItems(params.id)
   return L.buildDocument(params.id, Number(query.version) || null)
 })

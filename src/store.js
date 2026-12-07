@@ -18,7 +18,13 @@ export function markBackup() {
 }
 export function backupLabel() {
   if (!backup.last) return 'never'
-  const days = Math.floor((Date.now() - new Date(backup.last)) / 86400000)
-  return days <= 0 ? 'today' : days === 1 ? 'yesterday' : `${days} days ago`
+  const last = new Date(backup.last)
+  const now = new Date()
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate())
+  const backupDay = new Date(last.getFullYear(), last.getMonth(), last.getDate())
+  const days = Math.floor((today - backupDay) / 86400000)
+  const relative = days <= 0 ? 'today' : days === 1 ? 'yesterday' : `${days} days ago`
+  const absolute = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(last)
+  return `${relative} · ${absolute}`
 }
 export const backupStale = () => !backup.last || Date.now() - new Date(backup.last) > 7 * 86400000

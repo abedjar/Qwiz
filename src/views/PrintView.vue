@@ -5,6 +5,7 @@ import { api } from '../api'
 import ExamDocument from '../components/ExamDocument.vue'
 import Icon from '../components/Icon.vue'
 import { loadAssetsFor } from '../assets'
+import { pageMargin } from '../formatting'
 
 const route = useRoute()
 const doc = ref(null)
@@ -16,7 +17,8 @@ let style
 function applyPageStyle(settings) {
   style = document.createElement('style')
   const numbers = settings.page_numbers ? '@bottom-center { content: counter(page); font: 9pt sans-serif; color: #555; }' : ''
-  style.textContent = `@page { size: ${settings.page_size || 'Letter'}; margin: 0.75in 0.8in 0.85in; ${numbers} }`
+  const margin = (key, fallback) => `${pageMargin(settings, key, fallback)}in`
+  style.textContent = `@page { size: ${settings.page_size || 'Letter'}; margin: ${margin('page_margin_top', 0.75)} ${margin('page_margin_right', 0.8)} ${margin('page_margin_bottom', 0.85)} ${margin('page_margin_left', 0.8)}; ${numbers} }`
   document.head.appendChild(style)
 }
 
