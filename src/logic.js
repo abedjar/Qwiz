@@ -290,7 +290,6 @@ export async function toMarkdown(doc, key = false) {
         const lines = Math.max(1, Number(b.answer_lines) || st.essay_lines || 8)
         if (b.answer_space === 'blank') L.push(`<div style="height:${lines * 1.7}em"></div>`, '')
         else L.push(Array.from({ length: lines }, () => '____________________________________________________________  ').join('  \n'), '')
-        if (b.page_break_after_answer) L.push(PB, '')
       }
     }
   }

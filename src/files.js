@@ -40,7 +40,7 @@ export async function exportPoolFile(poolId) {
 }
 
 // ---- whole-database backup / restore ----
-const TABLES = ['pools', 'categories', 'questions', 'exams', 'exam_items', 'exam_versions']
+const TABLES = ['pools', 'categories', 'questions', 'exams', 'exam_groups', 'exam_items', 'exam_versions']
 
 export async function exportBackup() {
   const tables = {}

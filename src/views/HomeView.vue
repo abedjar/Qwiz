@@ -81,9 +81,9 @@ async function addSamples() {
       <h2>Your data</h2>
       <p class="muted" style="margin:4px 0 12px">Everything is stored in this browser, on this computer. Nothing is sent anywhere, so a backup file is your only safety net: browsers can lose site data if it is cleared.</p>
       <div class="row" style="flex-wrap:wrap">
-        <button class="btn primary" @click="backupNow"><Icon name="download" /> Export backup</button>
-        <label class="btn"><Icon name="upload" /> Restore backup<input type="file" accept=".json" hidden @change="restore" /></label>
-        <button class="btn" @click="addSamples">Add sample pools</button>
+        <button class="btn primary" @click="backupNow"><Icon name="databaseRestore" /> Export backup</button>
+        <label class="btn"><Icon name="databaseBackup" /> Restore backup<input type="file" accept=".json" hidden @change="restore" /></label>
+        <button class="btn" @click="addSamples"><Icon name="databaseAdd" /> Add sample pools</button>
         <span class="grow"></span>
         <span class="badge" :class="backupStale() ? 'red' : 'plain'">Last backup: {{ backupLabel() }}</span>
         <span class="badge plain" :title="backup.persisted ? 'The browser has agreed not to evict this data.' : 'The browser may clear this data if disk space runs low.'">Storage {{ backup.persisted ? 'protected' : 'not guaranteed' }}</span>

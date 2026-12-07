@@ -14,3 +14,15 @@ db.version(1).stores({
   exam_versions: '++id, exam_id',                        // generated forms: { label, seed, data }
   meta: 'key',
 })
+
+db.version(2).stores({
+  pools: '++id, name',
+  categories: '++id, pool_id',
+  questions: '++id, pool_id, category_id, parent_id',
+  assets: '++id, &sha256',
+  exams: '++id, title, group_id',
+  exam_items: '++id, exam_id, question_id',
+  exam_versions: '++id, exam_id',
+  exam_groups: '++id, name, sort_order',
+  meta: 'key',
+})

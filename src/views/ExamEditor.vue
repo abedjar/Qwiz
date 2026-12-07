@@ -60,6 +60,17 @@ let ready = false
 let uid = 0
 let selectionSync = 0
 const withUid = (it) => ({ ...it, uid: it.id ?? `new-${++uid}` })
+function materializeEssayPageBreaks(rows) {
+  const result = []
+  rows.forEach((item, index) => {
+    result.push(item)
+    if (item.kind !== 'question' || !item.snapshot?.base?.page_break_after_answer) return
+    const next = rows[index + 1]
+    if (next?.kind === 'page_break' && (next.section_id ?? null) === (item.section_id ?? null)) return
+    result.push(withUid({ kind: 'page_break', question_id: null, section_id: item.section_id ?? null, payload: { auto_after_answer: true } }))
+  })
+  return result
+}
 const fail = (e) => toast(e.message, 'error')
 const TYPE_LABEL = { mcq: 'Single', mcq_multi: 'Multi', tf: 'T/F', fill_blank: 'Fill', essay: 'Essay' }
 const setupSections = [
@@ -122,7 +133,8 @@ async function load() {
   formShuffleQuestions.value = !!data.settings.shuffle_questions
   formShuffleOptions.value = data.settings.shuffle_options !== false
   marginAll.value = Number(data.settings.page_margin_top) || 0.75
-  items.value = data.items.map(withUid)
+  items.value = materializeEssayPageBreaks(data.items.map(withUid))
+  if (items.value.length !== data.items.length) await saveItems(true)
   versions.value = data.versions
   pools.value = await api.get('/pools')
   if (pools.value.length) { poolId.value = pools.value[0].id; await loadBank() }
@@ -167,10 +179,14 @@ async function insertItem(item, matchKey) {
   const selected = items.value.find((x) => x.id === selectedId.value)
   item.section_id = selected?.section_id ?? null
   const at = insertIndex()
-  items.value.splice(at, 0, withUid(item))
+  const added = [withUid(item)]
+  if (item.kind === 'question' && item.snapshot?.base?.page_break_after_answer) {
+    added.push(withUid({ kind: 'page_break', question_id: null, section_id: item.section_id, payload: { auto_after_answer: true } }))
+  }
+  items.value.splice(at, 0, ...added)
   const saved = await saveItems(true)
-  const added = saved?.[at]
-  if (added) { selectedId.value = added.id; bankSelectedId.value = item.question_id ?? null }
+  const savedItem = saved?.[at]
+  if (savedItem) { selectedId.value = savedItem.id; bankSelectedId.value = item.question_id ?? null }
   await nextTick()
   document.querySelector('.block.sel')?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
 }
@@ -200,7 +216,10 @@ async function onDropQuestion(qid, afterItemId, sectionId = null) {
   if (inExam.value.has(qid)) { toast('That question is already in this exam'); return }
   const q = bank.value.find((x) => x.id === qid)
   const at = afterItemId == null ? 0 : items.value.findIndex((x) => x.id === afterItemId) + 1
-  items.value.splice(at, 0, withUid({ kind: 'question', question_id: qid, section_id: sectionId, payload: {}, question: q, variations: q?.variations.length ?? 0, snapshot: q ? { base: q, variations: q.variations } : null }))
+  const questionItem = { kind: 'question', question_id: qid, section_id: sectionId, payload: {}, question: q, variations: q?.variations.length ?? 0, snapshot: q ? { base: q, variations: q.variations } : null }
+  const added = [withUid(questionItem)]
+  if (q?.page_break_after_answer) added.push(withUid({ kind: 'page_break', question_id: null, section_id: sectionId, payload: { auto_after_answer: true } }))
+  items.value.splice(at, 0, ...added)
   const saved = await saveItems(true)
   if (saved?.[at]) { selectedId.value = saved[at].id; bankSelectedId.value = qid }
 }
@@ -320,6 +339,14 @@ async function questionSaved(saved) {
     if (item?.snapshot) {
       if (item.snapshot.base.id === saved.id) item.snapshot.base = saved
       else item.snapshot.variations = item.snapshot.variations.map((v) => v.id === saved.id ? saved : v)
+    }
+    if (item?.snapshot?.base?.id === saved.id) {
+      const index = items.value.indexOf(item)
+      const next = items.value[index + 1]
+      const hasAutoBreak = next?.kind === 'page_break' && next.payload?.auto_after_answer
+      if (saved.page_break_after_answer && !hasAutoBreak) {
+        items.value.splice(index + 1, 0, withUid({ kind: 'page_break', question_id: null, section_id: item.section_id ?? null, payload: { auto_after_answer: true } }))
+      } else if (!saved.page_break_after_answer && hasAutoBreak) items.value.splice(index + 1, 1)
     }
     editing.value = null; editingItemId.value = null; editingLocal.value = false
     await saveItems(true)
@@ -467,14 +494,14 @@ onMounted(() => load().catch((e) => (loadError.value = e.message)))
       <button class="btn" @click="setupOpen = true"><Icon name="sliders" /> Setup</button>
       <button class="btn" style="color:var(--red)" @click="deleteExam"><Icon name="trash" /> Delete exam</button>
       <Menu>
-        <template #trigger="{ toggle }"><button class="btn primary" @click="toggle"><Icon name="download" /> Export <Icon name="down" :size="14" /></button></template>
+        <template #trigger="{ toggle }"><button class="btn primary" @click="toggle"><Icon name="upload" /> Export <Icon name="down" :size="14" /></button></template>
         <div class="menu-head">{{ formName ? `Form ${formName}` : 'Base exam' }}</div>
         <a class="menu-item" :href="printHref(0)" target="_blank"><Icon name="printer" /><span>Print or save as PDF<small>Student copy</small></span></a>
         <a class="menu-item" :href="printHref(1)" target="_blank"><Icon name="printer" /><span>Print or save as PDF<small>Answer key</small></span></a>
         <button class="menu-item" @click="downloadMd(0)"><Icon name="file" /><span>Markdown<small>Student copy</small></span></button>
         <button class="menu-item" @click="downloadMd(1)"><Icon name="file" /><span>Markdown<small>Answer key</small></span></button>
         <div class="menu-sep"></div>
-        <button class="menu-item" @click="downloadZip"><Icon name="download" /><span>All forms as Markdown<small>.zip with images, student copies and keys</small></span></button>
+        <button class="menu-item" @click="downloadZip"><Icon name="upload" /><span>All forms as Markdown<small>.zip with images, student copies and keys</small></span></button>
       </Menu>
     </div>
 

@@ -5,6 +5,8 @@ import { api } from '../api'
 import Icon from './Icon.vue'
 import Segmented from './Segmented.vue'
 import QuestionBlock from './QuestionBlock.vue'
+import { parseMarkdownImport } from '../logic'
+import { toast } from '../ui'
 
 const props = defineProps({ draft: Object, categories: Array, local: Boolean })
 const emit = defineEmits(['saved', 'cancel'])
@@ -70,6 +72,124 @@ function payload() {
   return p
 }
 const preview = computed(() => { const p = payload(); return { ...p, options: p.options.map((o) => o.trim() ? o : '*(empty option)*') } })
+
+function parseQuestionText() {
+  error.value = ''
+  try {
+    const source = normalizeEscapedOptionMarkers(f.body_md)
+    const parsed = parseMarkdownImport(source)
+    if (parsed.length !== 1) throw new Error(parsed.length ? 'Paste one question at a time to parse it.' : 'Could not find a question in the pasted text.')
+    const q = parsed[0]
+    if (!q.options?.length || q.options.some((option) => /^\s*(?:\([A-Za-z]\)|[A-Za-z][.)])\s/.test(option))) Object.assign(q, extractLabeledOptions(source, q))
+    if (!TYPES.some((type) => type.value === q.type)) throw new Error(`Unsupported question type: ${q.type}`)
+    f.type = q.type
+    f.body_md = q.body_md
+    f.points = Number(q.points) || 1
+    tagsText.value = (q.tags || []).join(', ')
+    if (['mcq', 'mcq_multi'].includes(q.type)) {
+      const correct = q.type === 'mcq' ? [q.answer] : (q.answer || [])
+      opts.value = (q.options || []).map((text, index) => mk(text, correct.includes(index)))
+    } else if (q.type === 'tf') tfAnswer.value = !!q.answer
+    else if (q.type === 'fill_blank') {
+      const answers = Array.isArray(q.answer) ? q.answer : String(q.answer || '').split('|').map((answer) => answer.trim()).filter(Boolean)
+      blanks.value = answers.map((answer) => mk(answer))
+    } else essayAnswer.value = q.answer || ''
+    if (q.type === 'mcq_multi') showSelectAllHint.value = q.show_select_all_hint !== false
+    toast('Question parsed')
+  } catch (e) { error.value = e.message }
+}
+
+function normalizeEscapedOptionMarkers(source) {
+  return String(source || '').split(/\r?\n/).map((line) => {
+    // AI tools sometimes escape Markdown punctuation in copied output. Normalize
+    // only choice lines so LaTeX and code in the question body stay untouched.
+    const markdownChoice = /^\s*\\?-\s*\\?\[\s*[xX ]\s*\\?\]/.test(line)
+    const labeledChoice = /^\s*\\?(?:\([A-Za-z0-9]+\\?\)|[A-Za-z0-9]+\\?[.)])\s/.test(line)
+    if (!markdownChoice && !labeledChoice) return line
+    return line.replace(/\\([\-\[\]().])/g, '$1')
+  }).join('\n')
+}
+
+function extractLabeledOptions(source, parsedQuestion) {
+  const lines = String(source || '').split(/\r?\n/)
+  const optionPattern = /^\s*(?:[-*]\s*)?(?:\[\s*([xX ])\s*\]\s*)?(?:\(([A-Za-z]|\d+)\)|([A-Za-z]|\d+)[.)])\s+(.+?)\s*$/
+  const answerPattern = /^\s*(?:correct\s+)?answer\s*:\s*(.+)$/i
+  const start = lines.findIndex((line) => optionPattern.test(line))
+  if (start < 0) return parsedQuestion
+  const options = []
+  const markedCorrect = []
+  let answerText = ''
+  for (const line of lines.slice(start)) {
+    const match = optionPattern.exec(line)
+    if (match) {
+      const label = match[2] || match[3]
+      options.push({ label: String(label).toUpperCase(), text: match[4] })
+      if ((match[1] || '').toLowerCase() === 'x') markedCorrect.push(options.length - 1)
+      continue
+    }
+    const answer = answerPattern.exec(line)
+    if (answer) { answerText = answer[1]; break }
+    if (options.length && line.trim() && /^(?:explanation|rationale)\s*:/i.test(line.trim())) break
+  }
+  if (options.length < 2) return parsedQuestion
+
+  const tokens = answerText.split(/\s*(?:,|\band\b|\|)\s*/i).map((value) => value.trim().replace(/[.)]$/, '')).filter(Boolean)
+  const answerIndexes = tokens.map((token) => {
+    const upper = token.toUpperCase()
+    const byLabel = options.findIndex((option) => option.label === upper)
+    if (byLabel >= 0) return byLabel
+    const numeric = Number(token)
+    if (Number.isInteger(numeric) && numeric >= 1 && numeric <= options.length) return numeric - 1
+    return options.findIndex((option) => option.text.toLowerCase() === token.toLowerCase())
+  }).filter((index) => index >= 0)
+  const correct = markedCorrect.length ? markedCorrect : [...new Set(answerIndexes)]
+  const declaredType = /^\s*type\s*:\s*(.+)$/im.exec(source)?.[1]?.trim().toLowerCase().replace(/-/g, '_')
+  const type = ['mcq', 'mcq_multi'].includes(declaredType) ? declaredType
+    : correct.length > 1 ? 'mcq_multi' : ['mcq', 'mcq_multi'].includes(parsedQuestion.type) ? parsedQuestion.type : 'mcq'
+  const stem = lines.slice(0, start).filter((line) => !/^\s*(?:type|points|tags|category)\s*:/i.test(line))
+  if (stem.length && /^\s*question\s*:\s*/i.test(stem[0])) stem[0] = stem[0].replace(/^\s*question\s*:\s*/i, '')
+  return {
+    ...parsedQuestion,
+    type,
+    body_md: stem.join('\n').trim(),
+    options: options.map((option) => option.text),
+    answer: type === 'mcq' ? (correct[0] ?? null) : correct,
+  }
+}
+
+function variationPrompt(question) {
+  const lines = [`type: ${question.type}`, `points: ${question.points ?? 1}`]
+  if (question.tags?.length) lines.push(`tags: ${question.tags.join(', ')}`)
+  lines.push('', question.body_md || '')
+  if (question.type === 'mcq' || question.type === 'mcq_multi') {
+    const correct = question.type === 'mcq' ? [question.answer] : (question.answer || [])
+    question.options.forEach((option, index) => lines.push(`- [${correct.includes(index) ? 'x' : ' '}] ${option}`))
+  } else if (question.type === 'tf') lines.push('', `Answer: ${question.answer ? 'True' : 'False'}`)
+  else if (question.type === 'fill_blank') lines.push('', `Answer: ${(question.answer || []).join(' | ')}`)
+  else lines.push('', `Answer: ${question.answer || ''}`)
+  return [
+    `Create exactly one new variation of the question below. Keep the same question type, learning objective, difficulty, and point value, but change the scenario, wording, or values enough to make it a distinct question. For fill-in-the-blank, include exactly one accepted answer per blank. For multiple choice, keep the same number of options and mark the correct option(s).`,
+    `Output exactly one question in this format in plaintext. Do not include an introduction, explanation, code fences, or any text outside the format. Start with type: and points: lines, then the question body. For multiple-choice questions, put each option on its own line as A) option text, B) option text, and so on. Put the correct choice letter or letters on an Answer: line (for example, Answer: B or Answer: A, C). For other question types, put the correct answer on an Answer: line. Do not add escape characters before punctuation or formatting. Preserve any backslashes that are part of the original question's LaTeX or code.`,
+    'output in copyable textfile pane.',
+    'Original question (including the correct answer):',
+    lines.join('\n'),
+  ].join('\n\n')
+}
+async function copyVariationPrompt() {
+  const prompt = variationPrompt(d)
+  try {
+    if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(prompt)
+    else {
+      const field = document.createElement('textarea')
+      field.value = prompt; field.style.position = 'fixed'; field.style.opacity = '0'
+      document.body.appendChild(field); field.select()
+      const copied = document.execCommand('copy')
+      field.remove()
+      if (!copied) throw new Error('Clipboard access is unavailable.')
+    }
+    toast('Variation prompt copied. Paste it into your AI tool.')
+  } catch (e) { error.value = `Could not copy the prompt: ${e.message}` }
+}
 
 async function save(another = false) {
   error.value = ''
@@ -146,6 +266,10 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKey))
             <button v-if="f.type === 'fill_blank'" type="button" class="btn sm" @click="insert('____')"><Icon name="blank" :size="14" /> Blank</button>
           </div>
           <textarea ref="bodyEl" v-model="f.body_md" class="code" rows="8" placeholder="Write in Markdown. Use $x^2$ for math and ``` for code." @paste="onPaste"></textarea>
+          <div class="question-input-actions">
+            <button type="button" class="btn sm" title="Parse one pasted question and extract its options and answer" @click="parseQuestionText"><Icon name="parse" :size="14" /> Parse</button>
+            <button v-if="isNew && isVariation" type="button" class="btn sm" @click="copyVariationPrompt"><Icon name="ai" :size="14" /> Ask AI</button>
+          </div>
 
           <div v-if="f.type === 'mcq' || f.type === 'mcq_multi'" style="margin-top:18px">
             <h3>Options</h3>

@@ -28,7 +28,7 @@ const keyText = computed(() => {
 </script>
 
 <template>
-  <div class="q" :class="{ 'no-num': !number, 'q-page-break-after': q.type === 'essay' && q.page_break_after_answer && !showKey }">
+  <div class="q" :class="{ 'no-num': !number }">
     <div class="q-num">{{ numberLabel }}</div>
     <div>
       <span v-if="showPoints" class="q-marks">({{ marks }})</span>
@@ -44,7 +44,6 @@ const keyText = computed(() => {
         <span :class="{ correct: showKey && q.answer === false }">{{ showKey && q.answer === false ? '●' : '○' }} False</span>
       </div>
       <div v-else-if="q.type === 'essay' && !showKey" class="q-answer-space" :class="{ 'q-lines': (q.answer_space || 'lines') === 'lines' }" :style="{ height: (q.answer_lines ?? essayLines) * 1.7 + 'em' }"></div>
-      <div v-if="q.type === 'essay' && q.page_break_after_answer && !showKey" class="q-page-break-hint no-print">Page break after answer</div>
       <div v-if="showKey && q.type === 'essay'" class="q-key"><b>Model answer</b><div class="md" v-html="renderMd(q.answer)"></div></div>
       <div v-else-if="showKey" class="q-key"><b>Answer:</b> {{ keyText }}</div>
     </div>

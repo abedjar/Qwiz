@@ -135,6 +135,47 @@ route('DELETE', '/questions/:id', ({ params }) =>
     return null
   }))
 
+// ---------- exam groups ----------
+route('GET', '/exam-groups', async () => (await db.exam_groups.toArray()).sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0) || a.name.localeCompare(b.name)))
+route('POST', '/exam-groups', async ({ body }) => {
+  const name = String(body.name || '').trim()
+  if (!name) throw new Error('Give the group a name.')
+  const rows = await db.exam_groups.toArray()
+  const id = await db.exam_groups.add({ name, sort_order: rows.reduce((max, row) => Math.max(max, row.sort_order ?? -1), -1) + 1 })
+  return db.exam_groups.get(id)
+})
+route('POST', '/exam-groups/reorder', async ({ body }) => {
+  const ids = [...new Set((body.ids || []).map(Number).filter(Number.isFinite))]
+  const groups = await db.exam_groups.toArray()
+  const ordered = [...ids.filter((id) => groups.some((group) => group.id === id)), ...groups.map((group) => group.id).filter((id) => !ids.includes(id))]
+  await db.transaction('rw', db.exam_groups, async () => {
+    for (const [sort_order, id] of ordered.entries()) await db.exam_groups.update(id, { sort_order })
+  })
+  return (await db.exam_groups.toArray()).sort((a, b) => a.sort_order - b.sort_order)
+})
+route('PUT', '/exam-groups/:id', async ({ params, body }) => {
+  const group = need(await db.exam_groups.get(params.id), 'Exam group')
+  const name = String(body.name || '').trim()
+  if (!name) throw new Error('Give the group a name.')
+  await db.exam_groups.update(group.id, { name })
+  return db.exam_groups.get(group.id)
+})
+route('DELETE', '/exam-groups/:id', async ({ params }) => {
+  need(await db.exam_groups.get(params.id), 'Exam group')
+  await db.transaction('rw', db.exam_groups, db.exams, async () => {
+    await db.exams.where('group_id').equals(params.id).modify({ group_id: null })
+    await db.exam_groups.delete(params.id)
+  })
+  return null
+})
+route('PUT', '/exams/:id/group', async ({ params, body }) => {
+  need(await db.exams.get(params.id), 'Exam')
+  const groupId = Number(body.group_id) || null
+  if (groupId != null) need(await db.exam_groups.get(groupId), 'Exam group')
+  await db.exams.update(params.id, { group_id: groupId })
+  return null
+})
+
 // ---------- import ----------
 route('POST', '/pools/:id/import', async ({ params, body }) => {
   need(await db.pools.get(params.id), 'Pool')
@@ -185,21 +226,28 @@ async function snapshotQuestion(questionId) {
   const plain = (q) => ({ ...q })
   return { base: plain(base), variations: variations.map(plain) }
 }
-const examOut = (e) => ({ id: e.id, title: e.title, front_matter: { ...L.DEFAULT_FRONT, ...e.front_matter }, settings: { ...L.DEFAULT_SETTINGS, ...e.settings }, sections: e.sections || [], forms_stale: !!e.forms_stale })
+const examOut = (e) => ({ id: e.id, title: e.title, group_id: e.group_id ?? null, front_matter: { ...L.DEFAULT_FRONT, ...e.front_matter }, settings: { ...L.DEFAULT_SETTINGS, ...e.settings }, sections: e.sections || [], forms_stale: !!e.forms_stale })
 const listVersions = async (examId) =>
   (await db.exam_versions.where('exam_id').equals(examId).toArray()).sort((a, b) => a.label.localeCompare(b.label)).map(({ id, label, seed }) => ({ id, label, seed }))
 
 route('GET', '/exams', async () => {
   const exams = (await db.exams.toArray()).sort((a, b) => b.id - a.id)
   return Promise.all(exams.map(async (e) => ({
-    id: e.id, title: e.title,
+    id: e.id, title: e.title, group_id: e.group_id ?? null,
     questions: await db.exam_items.where('exam_id').equals(e.id).filter((i) => i.kind === 'question').count(),
     versions: await db.exam_versions.where('exam_id').equals(e.id).count(),
   })))
 })
 route('POST', '/exams', async ({ body }) => {
   if (!body.title?.trim()) throw new Error('Give the exam a title.')
-  const id = await db.exams.add({ title: body.title.trim(), front_matter: body.front_matter || {}, settings: body.settings || {}, sections: [], forms_stale: false })
+  const groupId = Number(body.group_id) || null
+  if (groupId != null) need(await db.exam_groups.get(groupId), 'Exam group')
+  const id = await db.transaction('rw', db.exams, db.exam_items, async () => {
+    const sectionId = `section-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
+    const examId = await db.exams.add({ title: body.title.trim(), group_id: groupId, front_matter: body.front_matter || {}, settings: body.settings || {}, sections: [{ id: sectionId, title: 'Part 1' }], forms_stale: false })
+    await db.exam_items.add({ exam_id: examId, position: 0, kind: 'instructions', question_id: null, section_id: sectionId, payload: { text: '' } })
+    return examId
+  })
   return examOut(await db.exams.get(id))
 })
 route('GET', '/exams/:id', async ({ params }) => {
@@ -210,7 +258,7 @@ route('PUT', '/exams/:id', async ({ params, body }) => {
   const old = need(await db.exams.get(params.id), 'Exam')
   const changedStructure = JSON.stringify(old.sections || []) !== JSON.stringify(body.sections || old.sections || []) || old.settings?.shuffle_options !== body.settings?.shuffle_options
   const hasForms = await db.exam_versions.where('exam_id').equals(params.id).count()
-  await db.exams.update(params.id, { title: body.title?.trim() || 'Untitled exam', front_matter: body.front_matter, settings: body.settings, sections: body.sections ?? old.sections ?? [], ...(changedStructure && hasForms ? { forms_stale: true } : {}) })
+  await db.exams.update(params.id, { title: body.title?.trim() || 'Untitled exam', group_id: body.group_id ?? old.group_id ?? null, front_matter: body.front_matter, settings: body.settings, sections: body.sections ?? old.sections ?? [], ...(changedStructure && hasForms ? { forms_stale: true } : {}) })
   return examOut(await db.exams.get(params.id))
 })
 route('DELETE', '/exams/:id', ({ params }) =>
@@ -255,7 +303,10 @@ route('POST', '/exams/:id/add-random', async ({ params, body }) => {
       .filter((q) => q.parent_id == null && !used.has(q.id) && (!body.category_id || q.category_id === body.category_id))
     const picked = shuffle(pool).slice(0, Math.max(body.count || 0, 0))
     let pos = items.reduce((m, i) => Math.max(m, i.position), -1) + 1
-    for (const q of picked) await db.exam_items.add({ exam_id: params.id, position: pos++, kind: 'question', question_id: q.id, section_id: body.section_id ?? null, payload: {}, snapshot: await snapshotQuestion(q.id) })
+    for (const q of picked) {
+      await db.exam_items.add({ exam_id: params.id, position: pos++, kind: 'question', question_id: q.id, section_id: body.section_id ?? null, payload: {}, snapshot: await snapshotQuestion(q.id) })
+      if (q.type === 'essay' && q.page_break_after_answer) await db.exam_items.add({ exam_id: params.id, position: pos++, kind: 'page_break', question_id: null, section_id: body.section_id ?? null, payload: { auto_after_answer: true } })
+    }
     if (picked.length && hadForms) await db.exams.update(params.id, { forms_stale: true })
   })
   return loadItems(params.id)
