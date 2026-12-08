@@ -9,6 +9,7 @@ import Icon from '../components/Icon.vue'
 import QuestionBlock from '../components/QuestionBlock.vue'
 import QuestionEditor from '../components/QuestionEditor.vue'
 import ImportDialog from '../components/ImportDialog.vue'
+import Menu from '../components/Menu.vue'
 import { exportPoolFile } from '../files'
 import { saveBlob } from '../download'
 
@@ -20,11 +21,11 @@ const questions = ref([])
 const catFilter = ref(null)
 const search = ref('')
 const showKey = ref(true)
-const expanded = ref(new Set())
 const selectedId = ref(null)
 const splitRatio = ref(50)
 const editing = ref(null)
 const importing = ref(false)
+const importingCategoryId = ref(null)
 
 const TYPE_LABEL = { mcq: 'Single choice', mcq_multi: 'Multiple choice', tf: 'True / false', fill_blank: 'Fill in blank', essay: 'Essay' }
 const loadPool = async () => (pool.value = await api.get(`/pools/${id.value}`))
@@ -39,7 +40,6 @@ const catName = (cid) => pool.value?.categories.find((c) => c.id === cid)?.name
 const total = computed(() => pool.value?.categories.reduce((n, c) => n + c.questions, 0) ?? 0)
 const activeCat = computed(() => pool.value?.categories.find((c) => c.id === catFilter.value))
 const totalVariations = computed(() => library.pools.find((p) => p.id === id.value)?.variations ?? 0)
-const toggle = (qid) => { const s = new Set(expanded.value); s.has(qid) ? s.delete(qid) : s.add(qid); expanded.value = s }
 function selectQuestion(qid) {
   selectedId.value = qid
   nextTick(() => document.querySelector('.pool-preview-question.selected')?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }))
@@ -67,11 +67,9 @@ function addVariation(q) {
   editing.value = { ...v, id: null, parent_id: q.id }
 }
 async function saved(q, another) {
-  const wasVariation = !!q.parent_id
   editing.value = null
   await reload()
   toast('Question saved')
-  if (wasVariation) expanded.value = new Set(expanded.value).add(q.parent_id)
   if (another) newQuestion()
 }
 async function remove(q, isVariation) {
@@ -83,20 +81,34 @@ async function remove(q, isVariation) {
   await api.del(`/questions/${q.id}`); await reload()
 }
 
-async function renamePool() {
-  const name = await promptDialog({ title: 'Rename pool', label: 'Name', value: pool.value.name })
-  if (name) { pool.value = await api.put(`/pools/${id.value}`, { name, description: pool.value.description }); refreshLibrary() }
-}
 async function deletePool() {
   if (!(await confirmDialog({ title: `Delete “${pool.value.name}”?`, message: 'All its questions are deleted and removed from exams.' }))) return
   await api.del(`/pools/${id.value}`); await refreshLibrary(); router.push('/')
 }
-async function exportPool() {
-  const { blob, filename } = await exportPoolFile(id.value)
+async function exportPool(categoryId = null) {
+  const { blob, filename } = await exportPoolFile(id.value, categoryId)
   saveBlob(blob, filename)
 }
+async function renameCategory() {
+  if (!activeCat.value) return
+  const name = await promptDialog({ title: 'Rename category', label: 'Category name', value: activeCat.value.name, confirm: 'Save' })
+  if (!name) return
+  try { pool.value = await api.put(`/categories/${activeCat.value.id}`, { name }); refreshLibrary() } catch (e) { toast(e.message, 'error') }
+}
+async function deleteCategory() {
+  if (!activeCat.value) return
+  if (!(await confirmDialog({ title: `Delete “${activeCat.value.name}”?`, message: 'Categories can only be deleted when they contain no questions.' }))) return
+  try {
+    pool.value = await api.del(`/categories/${activeCat.value.id}`)
+    catFilter.value = null
+    await router.replace(`/pools/${id.value}/questions`)
+    await reload()
+  } catch (e) { toast(e.message, 'error') }
+}
+function openCategoryImport() { importingCategoryId.value = activeCat.value?.id ?? null; importing.value = true }
 async function imported(r) {
   importing.value = false
+  importingCategoryId.value = null
   toast(`Imported ${r.questions} questions and ${r.variations} variations`)
   await reload()
 }
@@ -105,14 +117,26 @@ watch(catFilter, async () => { await loadQuestions(); selectedId.value = questio
 watch(search, debounce(async () => { await loadQuestions(); if (!questions.value.some((q) => q.id === selectedId.value)) selectedId.value = questions.value[0]?.id ?? null }, 250))
 watch(() => route.query.category, () => { catFilter.value = Number(route.query.category) || null })
 watch(selectedId, async () => { await nextTick(); document.querySelector('.pool-preview-question.selected')?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); document.querySelector('.pool-question-list .qrow-selected')?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }) })
-watch(id, () => { catFilter.value = null; search.value = ''; expanded.value = new Set(); selectedId.value = null; reload() })
-onMounted(reload)
+watch(id, () => { catFilter.value = null; search.value = ''; selectedId.value = null; reload() })
+onMounted(async () => {
+  await reload()
+  if (route.query.new) newQuestion()
+})
 </script>
 
 <template>
   <div class="wb pool-wb" v-if="pool">
     <div class="wb-bar pool-wb-bar">
-      <input class="title-input" type="text" :value="pool.name" aria-label="Pool name" readonly title="Click to rename" @click="renamePool" />
+      <div class="pool-title-breadcrumb">
+        <span class="pool-crumb-name">{{ pool.name }}</span>
+        <template v-if="activeCat">
+          <span class="pool-crumb-separator" aria-hidden="true">&gt;</span>
+          <div class="row pool-category-menu">
+        <span class="pool-category-name">{{ activeCat.name }}</span>
+        <Menu align="left"><template #trigger="{ toggle }"><button class="btn quiet sm icon" title="Category actions" aria-label="Category actions" @click="toggle"><Icon name="down" :size="14" /></button></template><button class="menu-item" @click="deleteCategory"><Icon name="trash" /><span>Delete category</span></button><button class="menu-item" @click="renameCategory"><Icon name="edit" /><span>Rename category</span></button><button class="menu-item" @click="openCategoryImport"><Icon name="download" /><span>Import questions</span></button><button class="menu-item" @click="exportPool(activeCat.id)"><Icon name="upload" /><span>Export category</span></button><button class="menu-item" @click="newQuestion"><Icon name="plus" /><span>New question</span></button></Menu>
+          </div>
+        </template>
+      </div>
       <span class="saved">{{ total }} questions · {{ totalVariations }} variations</span>
       <span class="grow"></span>
       <button class="btn" @click="importing = true"><Icon name="download" /> Import</button>
@@ -125,7 +149,7 @@ onMounted(reload)
     <aside class="bank pool-bank">
       <div class="bank-top">
         <div class="search"><Icon name="search" /><input type="text" v-model="search" placeholder="Search questions and tags" aria-label="Search questions and tags" /></div>
-        <label class="check small muted"><input type="checkbox" v-model="showKey" /> Show answers when expanded</label>
+        <label class="check small muted"><input type="checkbox" v-model="showKey" /> Show answers</label>
       </div>
       <div class="bank-list pool-question-list">
       <div v-if="!questions.length" class="empty">
@@ -136,9 +160,9 @@ onMounted(reload)
           <button class="btn" @click="importing = true"><Icon name="download" /> Import</button>
         </div>
       </div>
-      <div v-for="q in questions" :key="q.id" class="qrow" :data-question-id="q.id" :class="{ 'qrow-selected': selectedId === q.id }">
+      <div v-for="(q, index) in questions" :key="q.id" class="qrow" :data-question-id="q.id" :class="{ 'qrow-selected': selectedId === q.id }">
         <div class="qrow-head" tabindex="0" @click="selectQuestion(q.id)" @keydown.enter="selectQuestion(q.id)">
-          <button class="btn quiet sm icon" :title="expanded.has(q.id) ? 'Collapse question' : 'Expand question'" @click.stop="toggle(q.id)"><Icon name="right" :size="14" class="chev" :class="{ open: expanded.has(q.id) }" /></button>
+          <span class="qrow-number" aria-hidden="true">{{ index + 1 }}</span>
           <div class="qrow-text" @dblclick.stop="editQuestion(q)">
             <div class="clamp" v-html="rowPreview(q.body_md)"></div>
             <div class="qrow-meta">
@@ -155,9 +179,6 @@ onMounted(reload)
             <button class="btn sm quiet icon" title="Delete question" @click="remove(q, false)"><Icon name="trash" :size="14" /></button>
           </div>
         </div>
-        <div v-if="expanded.has(q.id)" class="qrow-body compact-question">
-          <div class="sheet"><div class="paper flat"><QuestionBlock :q="q" :show-key="showKey" /></div></div>
-        </div>
       </div>
       </div>
     </aside>
@@ -165,23 +186,30 @@ onMounted(reload)
     <div class="deskwrap pool-deskwrap"><section class="desk pool-preview-pane">
       <header class="pool-preview-head"><div class="grow"><h2>{{ activeCat?.name || 'All categories' }} preview</h2><p class="muted small">{{ questions.length }} questions · Select a question on either side to keep both panes in sync.</p></div></header>
       <div class="pool-preview-list">
-        <article v-for="(q, index) in questions" :key="q.id" class="pool-preview-question" :class="{ selected: selectedId === q.id }" :data-question-id="q.id" @click="selectedId = q.id">
-          <div class="row pool-preview-actions"><span class="badge plain">Question {{ index + 1 }}</span><span class="grow"></span>
+        <article v-for="(q, index) in questions" :key="q.id" class="pool-preview-question" :class="{ selected: selectedId === q.id }" :data-question-id="q.id" @click="selectQuestion(q.id)">
+          <div class="pool-question-toolbar">
+            <span class="pool-question-number">{{ String(index + 1).padStart(2, '0') }}</span>
+            <span class="badge" :class="`t-${q.type}`">{{ TYPE_LABEL[q.type] }}</span>
+            <span class="badge plain">{{ +q.points }} {{ q.points === 1 ? 'mark' : 'marks' }}</span>
+            <span v-if="q.variations.length" class="badge blue"><Icon name="layers" :size="12" /> {{ q.variations.length }} {{ q.variations.length === 1 ? 'variation' : 'variations' }}</span>
+            <span class="grow"></span>
             <button class="btn sm" @click.stop="editQuestion(q)"><Icon name="edit" :size="14" /> Edit</button>
-            <button class="btn sm quiet icon" title="Delete question" @click.stop="remove(q, false)"><Icon name="trash" :size="14" /></button>
+            <button class="btn sm quiet icon" title="Delete question" aria-label="Delete question" @click.stop="remove(q, false)"><Icon name="trash" :size="14" /></button>
           </div>
-          <div class="sheet" @dblclick.stop="editQuestion(q)"><QuestionBlock :q="q" :show-key="showKey" /></div>
-          <div v-for="(v, i) in q.variations" :key="v.id" class="variation">
-            <div class="var-head"><span class="badge blue">Variation {{ i + 1 }}</span><span class="grow"></span>
-              <button class="btn sm" @click.stop="editQuestion(v)"><Icon name="edit" :size="14" /> Edit</button>
-              <button class="btn sm quiet icon" title="Delete variation" @click.stop="remove(v, true)"><Icon name="trash" :size="14" /></button></div>
-            <div class="sheet" style="margin-top:0" @dblclick.stop="editQuestion(v)"><QuestionBlock :q="v" :show-key="showKey" /></div>
+          <div class="sheet pool-question-content" @dblclick.stop="editQuestion(q)"><QuestionBlock :q="q" :show-key="showKey" /></div>
+          <div v-if="q.variations.length" class="pool-variations">
+            <div v-for="(v, i) in q.variations" :key="v.id" class="pool-preview-variation">
+              <div class="pool-variation-toolbar"><span><Icon name="layers" :size="13" /> Variation {{ i + 1 }}</span><span class="grow"></span>
+                <button class="btn sm" @click.stop="editQuestion(v)"><Icon name="edit" :size="14" /> Edit</button>
+                <button class="btn sm quiet icon" title="Delete variation" aria-label="Delete variation" @click.stop="remove(v, true)"><Icon name="trash" :size="14" /></button></div>
+              <div class="sheet pool-question-content" @dblclick.stop="editQuestion(v)"><QuestionBlock :q="v" :show-key="showKey" /></div>
+            </div>
           </div>
         </article>
       </div>
     </section></div>
     </div>
     <QuestionEditor v-if="editing" :key="editing.id ?? 'new' + (editing.parent_id ?? '')" :draft="editing" :categories="pool.categories" @saved="saved" @cancel="editing = null" />
-    <ImportDialog v-if="importing" :pool-id="id" @done="imported" @cancel="importing = false" />
+    <ImportDialog v-if="importing" :pool-id="id" :category-id="importingCategoryId" @done="imported" @cancel="importing = false; importingCategoryId = null" />
   </div>
 </template>

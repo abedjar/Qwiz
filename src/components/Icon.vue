@@ -1,6 +1,6 @@
 <script setup>
 import {
-  BetweenHorizontalStart, Check, ChevronDown, ChevronRight, ChevronUp, Code, Copy,
+  BetweenHorizontalStart, Check, ChevronDown, ChevronRight, ChevronUp, Code, Copy, Info,
   DatabaseArrowDown, DatabaseBackup, DatabasePlus, Download, File, Folder, GripVertical, Image, Layers, ListChecks, PanelLeft,
   Pencil, Plus, Printer, RefreshCw, Search, SeparatorHorizontal, Shuffle,
   Sigma, SlidersHorizontal, Sparkles, Tag, Text, Trash2, Upload, X,
@@ -36,6 +36,8 @@ const icons = {
   pagebreak: SeparatorHorizontal,
   copy: Copy,
   parse: ListChecks,
+  list: ListChecks,
+  info: Info,
   ai: Sparkles,
   text: Text,
   tag: Tag,

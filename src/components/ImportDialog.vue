@@ -2,7 +2,7 @@
 import { ref } from 'vue'
 import { api } from '../api'
 
-const props = defineProps({ poolId: Number })
+const props = defineProps({ poolId: Number, categoryId: { type: Number, default: null } })
 const emit = defineEmits(['done', 'cancel'])
 const text = ref('')
 const format = ref('md')
@@ -17,7 +17,7 @@ async function onFile(ev) {
 }
 async function run() {
   error.value = ''; busy.value = true
-  try { emit('done', await api.post(`/pools/${props.poolId}/import`, { format: format.value, text: text.value })) }
+  try { emit('done', await api.post(`/pools/${props.poolId}/import`, { format: format.value, text: text.value, category_id: props.categoryId })) }
   catch (e) { error.value = e.message } finally { busy.value = false }
 }
 const example = `type: mcq

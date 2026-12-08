@@ -186,6 +186,11 @@ route('POST', '/pools/:id/import', async ({ params, body }) => {
     items = Array.isArray(data) ? data : data.questions || []
     if (!Array.isArray(data)) assetMap = await L.storeAssetsFromExport(data.assets)
   } else items = L.parseMarkdownImport(body.text)
+  if (body.category_id) {
+    const category = need(await db.categories.get(body.category_id), 'Category')
+    if (category.pool_id !== Number(params.id)) throw new Error('That category is not in this pool.')
+    items = items.map((item) => item.is_variation ? item : { ...item, category: category.name })
+  }
   return db.transaction('rw', db.questions, db.categories, () => L.importQuestions(params.id, items, assetMap))
 })
 

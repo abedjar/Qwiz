@@ -138,7 +138,7 @@ watch(() => library.pools, loadSidebarPools)
             <button type="button" class="link tree-row" :aria-expanded="openPools.has(p.id)" @click="openPool(p)"><Icon name="folder" :size="14" /><span class="clamp">{{ p.name }}</span><span class="n">{{ p.questions }}</span></button>
             <button type="button" class="btn quiet sm icon tree-add" :title="`Add category to ${p.name}`" :aria-label="`Add category to ${p.name}`" @click.stop="newCategory(p)"><Icon name="plus" :size="14" /></button>
           </div>
-          <div v-if="openPools.has(p.id)" class="tree-children"><router-link v-for="c in p.categories || []" :key="c.id" :to="{ path: `/pools/${p.id}`, query: { category: c.id } }" class="link tree-row sub-link"><Icon name="tag" :size="14" /><span class="clamp">{{ c.name }}</span><span class="n">{{ c.questions }}</span></router-link></div>
+          <div v-if="openPools.has(p.id)" class="tree-children"><router-link v-for="c in p.categories || []" :key="c.id" :to="{ path: `/pools/${p.id}/questions`, query: { category: c.id } }" class="link tree-row sub-link"><Icon name="tag" :size="14" /><span class="clamp">{{ c.name }}</span><span class="n">{{ c.questions }}</span></router-link></div>
         </div>
         <div v-if="library.loaded && !library.pools.length" class="empty-note">No pools yet</div>
         <div class="side-h"><span class="exam-ungrouped-drop" :class="{ 'drop-target': dropGroupTarget === 'ungrouped' }" @dragover="allowExamDrop(null, $event)" @dragleave="dropGroupTarget = null" @drop="dropExamInGroup(null, $event)">Exams</span><span class="row side-actions"><button class="btn quiet sm icon" title="New exam group" aria-label="New exam group" @click="newExamGroup"><Icon name="plus" :size="14" /></button></span></div>

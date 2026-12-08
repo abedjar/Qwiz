@@ -34,8 +34,8 @@ export async function exportExamZip(examId) {
   return { blob: new Blob([zipSync(files)], { type: 'application/zip' }), filename: `${title}_markdown.zip` }
 }
 
-export async function exportPoolFile(poolId) {
-  const data = await L.exportPool(poolId)
+export async function exportPoolFile(poolId, categoryId = null) {
+  const data = await L.exportPool(poolId, categoryId)
   return { blob: text(JSON.stringify(data, null, 2), 'application/json'), filename: `${slug(data.name)}.pool.json` }
 }
 

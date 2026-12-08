@@ -2,6 +2,7 @@ import { createApp } from 'vue'
 import { createRouter, createWebHashHistory } from 'vue-router'
 import App from './App.vue'
 import HomeView from './views/HomeView.vue'
+import PoolOverview from './views/PoolOverview.vue'
 import PoolView from './views/PoolView.vue'
 import ExamEditor from './views/ExamEditor.vue'
 import PrintView from './views/PrintView.vue'
@@ -13,7 +14,8 @@ const router = createRouter({
   history: createWebHashHistory(),
   routes: [
     { path: '/', component: HomeView },
-    { path: '/pools/:id', component: PoolView },
+    { path: '/pools/:id', component: PoolOverview },
+    { path: '/pools/:id/questions', component: PoolView },
     { path: '/exams/:id', component: ExamEditor },
     { path: '/print/:id', name: 'print', component: PrintView },
   ],

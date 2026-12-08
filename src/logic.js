@@ -369,15 +369,17 @@ export async function importQuestions(poolId, items, assetMap = {}) {
 }
 
 // ---------- pool export ----------
-export async function exportPool(poolId) {
+export async function exportPool(poolId, categoryId = null) {
   const pool = await db.pools.get(poolId)
   const cats = await db.categories.where('pool_id').equals(poolId).toArray()
+  const selectedCategory = categoryId == null ? null : cats.find((c) => c.id === Number(categoryId))
+  if (categoryId != null && !selectedCategory) throw new Error('Category not found.')
   const catName = Object.fromEntries(cats.map((c) => [c.id, c.name]))
   const all = await db.questions.where('pool_id').equals(poolId).sortBy('id')
   const clean = (q) => ({ type: q.type, body_md: q.body_md, options: q.options, answer: q.answer, points: q.points, tags: q.tags,
     ...(q.type === 'mcq_multi' ? { show_select_all_hint: q.show_select_all_hint } : {}),
     ...(q.type === 'essay' ? { answer_lines: q.answer_lines, answer_space: q.answer_space, page_break_after_answer: q.page_break_after_answer } : {}) })
-  const questions = all.filter((q) => q.parent_id == null).map((p) => ({
+  const questions = all.filter((q) => q.parent_id == null && (!selectedCategory || q.category_id === selectedCategory.id)).map((p) => ({
     ...clean(p), category: catName[p.category_id], variations: all.filter((v) => v.parent_id === p.id).map(clean),
   }))
   const assets = {}
@@ -385,5 +387,5 @@ export async function exportPool(poolId) {
     const a = await db.assets.get(id)
     if (a) assets[id] = { filename: a.filename, mime: a.mime, data: bufToB64(a.data) }
   }
-  return { format: 'exam-maker-pool', version: 1, name: pool.name, categories: cats.map((c) => c.name).sort(), questions, assets }
+  return { format: 'exam-maker-pool', version: 1, name: selectedCategory ? `${pool.name} - ${selectedCategory.name}` : pool.name, categories: (selectedCategory ? [selectedCategory] : cats).map((c) => c.name).sort(), questions, assets }
 }
